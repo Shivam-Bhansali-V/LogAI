@@ -5,7 +5,7 @@ this file. Changing a field name or meaning needs a commit to this file first, a
 other side.
 
 - Default run folder: `data/processed/` (or `data/cache/<dataset_id>/` for cached datasets).
-- Headless/Docker runs: `output/<run_name>/`, chosen with
+- Headless runs: `output/<run_name>/`, chosen with
   `run_pipeline(dataset_id, raw_path, processed_dir="output/<run_name>")` in
   `src/logpulse/orchestrator/graph.py`, or `load_config(..., processed_dir=...)`.
 - Window size for a run is in `run_meta.json["window_minutes"]`. Read it with

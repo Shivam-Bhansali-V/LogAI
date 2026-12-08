@@ -240,6 +240,7 @@ def base_layout(fig: go.Figure, height: int = 360, **kw: Any) -> go.Figure:
 # ---------------------------------------------------------------------------
 # Run folders
 # ---------------------------------------------------------------------------
+@st.cache_data(show_spinner=False, ttl=15)
 def list_runs() -> Dict[str, Path]:
     runs: Dict[str, Path] = {}
     cands = [p for parent in RUN_PARENTS if parent.exists() for p in parent.iterdir() if p.is_dir()]
@@ -281,14 +282,19 @@ def pload(run: Path, name: str, cols: Optional[List[str]] = None) -> pd.DataFram
     return _read_parquet(str(p), tuple(cols) if cols else None, _mtime(p)) if p.exists() else pd.DataFrame()
 
 
+@st.cache_data(show_spinner=False, max_entries=256)
+def _lines(path: str, ids: Tuple[int, ...], _m: float) -> pd.DataFrame:
+    import pyarrow.parquet as pq
+    cols = ["line_id", "timestamp", "component", "level", "content"]
+    return pq.read_table(path, columns=cols, filters=[("line_id", "in", list(ids))]).to_pandas()
+
+
 def lines(run: Path, ids: List[int]) -> pd.DataFrame:
-    ids = sorted({int(i) for i in ids})[:40]
+    ids = tuple(sorted({int(i) for i in ids})[:40])
     p = run / "parsed.parquet"
     if not ids or not p.exists():
         return pd.DataFrame()
-    import pyarrow.parquet as pq
-    cols = ["line_id", "timestamp", "component", "level", "content"]
-    return pq.read_table(p, columns=cols, filters=[("line_id", "in", ids)]).to_pandas()
+    return _lines(str(p), ids, _mtime(p))
 
 
 def missing(name: str) -> None:
@@ -299,11 +305,12 @@ def log_lines(run: Path, ids: List[int], limit: int = 8) -> None:
     df = lines(run, ids[:limit])
     if df.empty:
         return
-    for _, r in df.iterrows():
-        col = C["red"] if str(r["level"]) in ("ERROR", "FATAL", "SEVERE", "CRITICAL") else C["accent"]
-        st.markdown(f'<div class="log" style="--lc:{col}">L{int(r["line_id"])} · {esc(r["timestamp"])} · '
-                    f'{esc(r["component"])} · {esc(r["level"])}\n{esc(str(r["content"])[:300])}</div>',
-                    unsafe_allow_html=True)
+    out = []
+    for r in df.itertuples(index=False):
+        col = C["red"] if str(r.level) in ("ERROR", "FATAL", "SEVERE", "CRITICAL") else C["accent"]
+        out.append(f'<div class="log" style="--lc:{col}">L{int(r.line_id)} · {esc(r.timestamp)} · '
+                   f'{esc(r.component)} · {esc(r.level)}\n{esc(str(r.content)[:300])}</div>')
+    st.markdown("".join(out), unsafe_allow_html=True)  # one element instead of one per line
 
 
 def risk_color(level: str) -> str:
