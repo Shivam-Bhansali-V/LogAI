@@ -9,7 +9,7 @@ deliverables, over two days. We report them as four milestones:
 |---|---|---|---|
 | M1 Understand any log | 1 | 1. Understand logs | [M1.md](M1.md) |
 | M2 Detect and verify anomalies | 1 | 2. Detect anomalies | [M2.md](M2.md) |
-| M3 Correlate, find root cause, predict | 2 | 3. Correlate events, 4. Predict failures | [M3.md](M3.md) |
+| M3 Correlate, Root Cause Analysis (RCA), predict | 2 | 3. Correlate events, 4. Predict failures | [M3.md](M3.md) |
 | M4 Advise, verify, deliver | 2 | 5. Recommend actions + mandatory deliverables | [M4.md](M4.md) |
 
 The organisers did not publish separate milestone definitions in this repository, so this mapping follows
