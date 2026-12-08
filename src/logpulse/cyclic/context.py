@@ -17,7 +17,7 @@ import pandas as pd
 
 from logpulse import state as S
 from logpulse.config import load_config
-from logpulse.detection.signals import FAILURE_RE, RARE_BELOW
+from logpulse.detection.signals import FAILURE_RE, RARE_BELOW, routine_failure_events
 
 
 @lru_cache(maxsize=4)
@@ -29,6 +29,8 @@ def _load(processed_dir: str, dataset_id: str, raw_path: str) -> dict:
     parsed["failure"] = (parsed[S.COL_LEVEL] != "DEBUG") & text.str.contains(FAILURE_RE, na=False)
     # a WARNING from a template that fires in most windows (e.g. a periodic cache sweep) is routine, not trouble
     win = parsed[S.COL_TIMESTAMP].dt.floor("1min")
+    # same for failure-sounding text logged all day at INFO ("HTTP exception thrown: No instances found")
+    parsed["failure"] &= ~parsed[S.COL_EVENT_ID].isin(routine_failure_events(parsed, win))
     coverage = parsed.assign(_w=win).groupby(S.COL_EVENT_ID)["_w"].nunique() / max(1, win.nunique())
     routine = set(coverage[coverage >= 0.2].index)
     parsed["warning"] = parsed[S.COL_LEVEL].isin(["WARNING", "WARN"]) & ~parsed[S.COL_EVENT_ID].isin(routine)

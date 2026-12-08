@@ -149,24 +149,39 @@ export interface RootCauseResponse {
     message: string;
   }>;
   graph: {
-    nodes: Array<{
-      id: string;
-      kind: string;
-      label: string;
-      severe_events?: number;
-      total_events?: number;
-      earliest_onset?: string;
-      count?: number;
-      degree?: number;
-    }>;
-    edges: Array<{
-      source: string;
-      target: string;
-      relation: string;
-      weight?: number;
-      delta_seconds?: number;
-    }>;
+    method?: string;
+    nodes: GraphNode[];
+    edges: GraphEdge[];
   };
+}
+
+export interface GraphNode {
+  id: string;
+  kind: "service" | "template" | "entity" | string;
+  label: string;
+  trouble_lines?: number;
+  severe_lines?: number;
+  rank?: number;
+  root_cause_score?: number;
+  earliest_onset?: string;
+  first_seen?: string;
+  count?: number;
+  degree?: number;
+  window?: string;
+  score?: number;
+  why?: string;
+  evidence_line_ids?: number[];
+}
+
+export interface GraphEdge {
+  source: string;
+  target: string;
+  relation: "precedes" | "emits" | "logged_by" | string;
+  lift?: number;
+  support?: number;
+  confidence?: number;
+  lag_seconds?: number;
+  count?: number;
 }
 
 export interface PredictionResponse {

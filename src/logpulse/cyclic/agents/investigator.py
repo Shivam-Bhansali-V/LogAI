@@ -56,6 +56,18 @@ def _rank(case: CaseFile, ctx: RunContext) -> Dict[str, Any]:
                 for c in verified]
     incidents = build_incidents_from_findings(findings, gap_seconds=max(600, 2 * ctx.minutes * 60))
     trouble = ctx.trouble()
+    # lines a verified anomaly cites are abnormal by verdict, even when INFO (slow spawns): without
+    # them, a silent failure leaves only routine noise to rank and the wrong service wins
+    # (entity-scoped claims only: they cite the abnormal lines themselves, not samples of a count)
+    ev_ids = {int(i) for c in verified if ":" in str(c.scope) for i in c.evidence_line_ids}
+    if ev_ids:
+        p = ctx.parsed
+        extra = p[p[S.COL_LINE_ID].isin(ev_ids) & ~p[S.COL_LINE_ID].isin(trouble[S.COL_LINE_ID])].copy()
+        if not extra.empty:
+            extra["window"] = extra[S.COL_TIMESTAMP].dt.floor(f"{ctx.minutes}min")
+            extra["is_bad"] = True
+            trouble = pd.concat([trouble, extra])
+        trouble.loc[trouble[S.COL_LINE_ID].isin(ev_ids), "is_bad"] = True
     trouble["severe"] = trouble["is_bad"]
     trouble[S.COL_COMPONENT] = trouble[S.COL_COMPONENT].astype(str).replace("", "unknown")
     trouble["unit"] = trouble[S.COL_COMPONENT]

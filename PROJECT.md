@@ -145,8 +145,15 @@ Rules inside `param_outlier`, each added to fix a measured failure (see §12):
    window allowed inside an episode). The *Skeptic* (`detection/skeptic.py`) checks each one:
    persistence, agreement, rhythm (does it beat comparable windows?), routine noise. The verdict
    is confirmed, downgraded or rejected.
-3. **Correlation agent**: the *Detective* turns confirmed anomalies into incidents. It learns a
-   "precedes" lift graph between services from the log itself and ranks root causes on it.
+3. **Correlation agent**: the *Detective* turns confirmed anomalies into incidents, learns a
+   "precedes" lift graph between services from the log itself, and ranks root causes on it
+   (0.4 × earliness + 0.35 × downstream reach + 0.25 × share of abnormal lines).
+   *Trouble* = a severe level, failure text that is **not routine background** (failure-sounding
+   text never logged at an error level yet present in ≥ 20 % of windows, e.g. OpenStack's INFO
+   "HTTP exception thrown: No instances found for any event" every ~40 s), a rare template, or a
+   line cited by a verified **entity-scoped** anomaly (so silent INFO failures such as slow spawns
+   reach the ranking). The evidence graph shows abnormal entities → services (learned "precedes"
+   arcs with lift and lag) → the templates each service emitted during incidents.
 4. **Prediction agent**: the *Forecaster* finds precursor templates (lift, significance, lead
    time), fits a trend band, and outputs a High / Medium / Low risk score.
 5. **Advisor agent**: produces playbook actions (`config/dependencies.yaml`) with cited line
@@ -436,6 +443,15 @@ Final cyclic run:
 No threshold was tuned to the labels. The 2 remaining "false" minutes are VM `d7d68893` at
 21:44–21:45. Its spawn took 27.6 s vs 20.6 s (z 10), in the middle of the 21:42–21:47
 incident. It is a real slowdown that the labels do not list.
+
+### Root cause (OpenStack)
+
+The ranking used to name `nova.api.openstack.wsgi`: its "146 error/failure records" were a routine
+INFO message containing the word "exception". With routine text excluded and verified slow-spawn
+lines counted, both pipelines name **nova.compute.manager** ("Took N seconds to … the instance on
+the hypervisor"). In the cyclic loop the Investigator first proposed `nova.osapi_compute.wsgi.server`
+(slow API calls); the Skeptic rejected it twice and the loop settled on the compute manager, which
+the Commander approved (confidence 0.63).
 
 ### BGL (Blue Gene/L, full log installed locally)
 

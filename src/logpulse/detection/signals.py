@@ -58,6 +58,27 @@ DURATION_WORD_RE = re.compile(
 )
 
 
+ROUTINE_COVERAGE = 0.2  # an event present in >= 20 % of windows is background traffic
+
+
+def routine_failure_events(df: pd.DataFrame, window: pd.Series) -> set:
+    """Events whose failure-sounding TEXT is routine: never logged at a severe level, yet present in
+    >= ROUTINE_COVERAGE of windows. OpenStack logs "HTTP exception thrown: No instances found for any
+    event" at INFO every ~40 s; the word "exception" made it the 'root cause'. A real failure either
+    carries a severe level or is not an all-day background message."""
+    if df.empty:
+        return set()
+    ev = df[S.COL_EVENT_ID]
+    text = df[S.COL_CONTENT].astype(str).str.slice(0, 400)
+    fail = (df[S.COL_LEVEL] != "DEBUG") & text.str.contains(FAILURE_RE, na=False)
+    if not fail.any():
+        return set()
+    n_win = max(1, int(window.nunique()))
+    coverage = window[fail].groupby(ev[fail]).nunique() / n_win
+    severe_ev = set(ev[df[S.COL_LEVEL].isin(S.SEVERE_LEVELS)])
+    return {int(e) for e, c in coverage.items() if c >= ROUTINE_COVERAGE and e not in severe_ev}
+
+
 def z_strength(z: float | np.ndarray) -> np.ndarray:
     """z = 3 -> 0.17, z = 8 -> 1.0 (Team-agreed mapping, same as the evaluation docs)."""
     return np.clip((np.asarray(z, dtype=float) - 2.0) / 6.0, 0.0, 1.0)

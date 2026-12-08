@@ -28,7 +28,7 @@ import pyarrow.parquet as pq
 from logpulse import state as S
 from logpulse.config import load_config
 from logpulse.correlation.incidents import build_incidents_from_findings
-from logpulse.detection.signals import FAILURE_RE, RARE_BELOW
+from logpulse.detection.signals import FAILURE_RE, RARE_BELOW, routine_failure_events
 from logpulse.logger import get_logger
 from logpulse.runmeta import window_minutes
 
@@ -41,16 +41,21 @@ MAX_UNITS = 60
 EVIDENCE_PER_CAUSE = 5
 
 
-def load_trouble(cfg: dict, minutes: int) -> pd.DataFrame:
-    """Records that look like trouble (severe/failure text or rare template), with their window."""
+def load_trouble(cfg: dict, minutes: int, evidence_ids: set | None = None) -> pd.DataFrame:
+    """Records that look like trouble, with their window: a severe level, failure text that is not
+    routine background (see routine_failure_events), a rare template, or a line cited by a verified
+    anomaly. The last matters when failures are silent: OpenStack's slow spawns are INFO lines."""
     cols = [S.COL_LINE_ID, S.COL_TIMESTAMP, S.COL_COMPONENT, S.COL_LEVEL, S.COL_EVENT_ID, S.COL_CONTENT]
     df = pq.read_table(cfg["paths"]["parsed"], columns=cols).to_pandas()
+    window = df[S.COL_TIMESTAMP].dt.floor(f"{minutes}min")
     rare = df.groupby(S.COL_EVENT_ID).cumcount() < RARE_BELOW
     severe = df[S.COL_LEVEL].isin(S.SEVERE_LEVELS)
     failure = (df[S.COL_LEVEL] != "DEBUG") & df[S.COL_CONTENT].astype(str).str.slice(0, 400).str.contains(FAILURE_RE, na=False)
-    out = df[severe | failure | rare].copy()
-    out["severe"] = (severe | failure)[out.index]
-    out["window"] = out[S.COL_TIMESTAMP].dt.floor(f"{minutes}min")
+    failure &= ~df[S.COL_EVENT_ID].isin(routine_failure_events(df, window))
+    verified = df[S.COL_LINE_ID].isin(evidence_ids or set())
+    out = df[severe | failure | rare | verified].copy()
+    out["severe"] = (severe | failure | verified)[out.index]
+    out["window"] = window[out.index]
     out[S.COL_COMPONENT] = out[S.COL_COMPONENT].astype(str).replace("", "unknown")
     del df
     return out
@@ -135,7 +140,7 @@ def rank_root_causes(sub: pd.DataFrame, unit_col: str, G: nx.DiGraph, names: Dic
             "top_template": names.get(top_eid, ""),
             "evidence_line_ids": [int(x) for x in ev[S.COL_LINE_ID].head(EVIDENCE_PER_CAUSE)],
             "rationale": (
-                f"first trouble at {onset}, {sev} error/failure records, precedes "
+                f"first trouble at {onset}, {sev} abnormal record(s) (errors, failures, verified anomaly evidence), precedes "
                 f"{len(downstream)} other affected unit(s) on the learned graph"
                 + (f" ({', '.join(downstream[:3])})" if downstream else "")
             ),
@@ -146,6 +151,59 @@ def rank_root_causes(sub: pd.DataFrame, unit_col: str, G: nx.DiGraph, names: Dic
         nxt = rows[i + 1]["root_cause_score"] if i + 1 < len(rows) else 0.0
         r["margin"] = round(r["root_cause_score"] - nxt, 4)
     return [{"rank": r.pop("rank"), **r} for r in rows]
+
+
+TEMPLATES_PER_SERVICE = 3
+MAX_ENTITY_NODES = 8
+
+
+def _enrich_graph(graph: dict, focus: pd.DataFrame, unit_col: str, multi: bool, names: Dict[int, str],
+                  findings: List[dict], trouble: pd.DataFrame, root_causes: List[dict]) -> None:
+    """Make the graph say what happened, not only which service preceded which:
+    service -> the templates it emitted in the incidents ("emits"), and each abnormal entity of a
+    verified finding (a VM, an IP) -> the service that logged its abnormal lines ("logged_by")."""
+    nodes, edges = graph["nodes"], graph["edges"]
+    ids = {n["id"] for n in nodes}
+    rank = {r["service"]: r for r in root_causes}
+    for n in nodes:
+        r = rank.get(n["id"])
+        if r:
+            n.update({"rank": r["rank"], "root_cause_score": r["root_cause_score"], "earliest_onset": r["earliest_onset"]})
+    if multi and not focus.empty:
+        for svc in [n["id"] for n in nodes if n["kind"] == "service"]:
+            g = focus[focus[unit_col] == svc]
+            for eid, cnt in g[S.COL_EVENT_ID].value_counts().head(TEMPLATES_PER_SERVICE).items():
+                tid = f"T{int(eid)}"
+                if tid not in ids:
+                    sub = focus[focus[S.COL_EVENT_ID] == eid]
+                    nodes.append({"id": tid, "kind": "template", "label": names.get(int(eid), tid)[:80],
+                                  "count": int(len(sub)), "severe_lines": int(sub["severe"].sum()),
+                                  "first_seen": str(sub[S.COL_TIMESTAMP].min())})
+                    ids.add(tid)
+                edges.append({"source": svc, "target": tid, "relation": "emits", "count": int(cnt)})
+    by_line = trouble.set_index(S.COL_LINE_ID)[unit_col] if not trouble.empty else pd.Series(dtype=str)
+    seen = 0
+    for f in sorted(findings, key=lambda x: -float(x.get("score", 0))):
+        ent = str(f.get("scope", ""))
+        if ":" not in ent or ent in ids or seen >= MAX_ENTITY_NODES:
+            continue
+        svcs = [by_line.get(int(i)) for i in f.get("evidence_line_ids", []) if int(i) in by_line.index]
+        svcs = [x for x in svcs if x in ids]
+        if not svcs:
+            continue
+        svc = max(set(svcs), key=svcs.count)
+        nodes.append({"id": ent, "kind": "entity", "label": ent if len(ent) <= 24 else ent[:20] + "…",
+                      "window": f"{f.get('window_start')} .. {f.get('window_end')}", "score": f.get("score"),
+                      "why": (f.get("reasons") or [""])[0][:200], "evidence_line_ids": f.get("evidence_line_ids", [])[:5]})
+        ids.add(ent)
+        edges.append({"source": ent, "target": svc, "relation": "logged_by", "count": len(svcs)})
+        seen += 1
+    deg: Dict[str, int] = defaultdict(int)
+    for e in edges:
+        deg[e["source"]] += 1
+        deg[e["target"]] += 1
+    for n in nodes:
+        n["degree"] = int(deg.get(n["id"], 0))
 
 
 def run_detective(cfg: dict | None = None) -> dict:
@@ -161,7 +219,12 @@ def run_detective(cfg: dict | None = None) -> dict:
 
     incidents = build_incidents_from_findings(verified.get("findings", []), gap_seconds=max(600, 2 * minutes * 60))
     grid = pd.DatetimeIndex(pd.read_parquet(cfg["paths"]["features"], columns=["window"])["window"])
-    trouble = load_trouble(cfg, minutes)
+    # only entity-scoped findings point at specific abnormal lines (a 42 s spawn of one VM); a
+    # system-wide mix/volume finding cites sample lines of a count, which may be routine traffic
+    confirmed = [f for f in verified.get("findings", []) if f.get("verdict") in ("confirmed", "downgraded")
+                 and ":" in str(f.get("scope", ""))]
+    evidence_ids = {int(i) for f in confirmed for i in f.get("evidence_line_ids", [])}
+    trouble = load_trouble(cfg, minutes, evidence_ids)
 
     # services when the log has several with trouble, else templates
     multi = trouble[S.COL_COMPONENT].nunique() >= 2
@@ -201,6 +264,7 @@ def run_detective(cfg: dict | None = None) -> dict:
     keep_set = set(keep)
     graph_payload = {"method": method, "nodes": nodes,
                      "edges": [e for e in edges if e["source"] in keep_set and e["target"] in keep_set]}
+    _enrich_graph(graph_payload, focus, unit_col, multi, names, confirmed, trouble, root_causes)
 
     correlation_payload = {
         "method": method,

@@ -42,5 +42,15 @@ def test_lift_graph_incidents_and_root_causes(tmp_path, monkeypatch):
     assert corr["incidents"] and corr["incidents"][0]["incident_id"] == "INC-001"
     assert corr["root_causes"][0]["rank"] == 1 and corr["root_causes"][0]["evidence_line_ids"]
     assert all({"timestamp", "line_id", "service"} <= set(t) for t in corr["timeline"])
+    ids = {n["id"] for n in graph["nodes"]}
+    kinds = {n["id"]: n["kind"] for n in graph["nodes"]}
     for e in graph["edges"]:
-        assert e["relation"] == "precedes" and e["lift"] >= 1.5 and e["support"] >= 2
+        assert e["source"] in ids and e["target"] in ids
+        assert e["relation"] in ("precedes", "emits", "logged_by")
+        if e["relation"] == "precedes":  # learned link between units
+            assert e["lift"] >= 1.5 and e["support"] >= 2
+        elif e["relation"] == "emits":  # a service and a template it emitted during incidents
+            assert kinds[e["source"]] == "service" and kinds[e["target"]] == "template" and e["count"] >= 1
+        else:  # an abnormal entity and the service that logged its lines
+            assert kinds[e["source"]] == "entity" and kinds[e["target"]] == "service"
+    assert all("degree" in n for n in graph["nodes"])
