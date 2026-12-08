@@ -37,8 +37,9 @@ ADVISOR = """You are the Advisor agent of a multi-agent incident investigation. 
 question using ONLY the run record given (router trace, claims with their checks, report). Cite claim
 ids (A-.., H-.., F-..) and log line ids written inline as L123 (no brackets) that appear in the record.
 Each claim's "status" is its FINAL status and "last_change" is the transition that produced it (an
-"appeal granted" means the appeal turned a rejected claim into a verified one). Human decisions are the
-operator's; say so when they explain an outcome. No markdown, no bold. If the record does not
+"appeal granted" means the appeal turned a rejected claim into a verified one). Each human_decision
+says "by": the operator, or the Commander when the operator left the gate to it; say who decided when
+it explains an outcome. No markdown, no bold. If the record does not
 answer the question, say so. Be concise: at most 150 words, plain sentences."""
 
 

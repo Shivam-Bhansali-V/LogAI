@@ -214,3 +214,32 @@ def run(case: CaseFile, focus: Dict[str, Any]) -> str:
         case.report_ready = False
         return "; ".join(reopened)
     return write_report(case, ctx)
+
+
+def gate_decision(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """'Leave it to the Commander' at the human gate: a plain-code approval policy, no LLM.
+
+    Approve only when the root cause clears the confidence threshold, the cited evidence still
+    matches the raw log, and neither the report nor the brief carries unsupported claims.
+    Otherwise reject once (the same back edge a human rejection fires) so the Investigator must
+    propose an alternative; after that, accept the best available answer and say why.
+    """
+    conf = payload.get("confidence") or 0.0
+    thr = payload.get("threshold", 0.55)
+    concerns = []
+    if not payload.get("integrity_ok", True):
+        concerns.append("cited evidence failed the integrity check")
+    if conf < thr:
+        concerns.append(f"confidence {conf} is below the {thr} threshold")
+    if payload.get("unsupported", 0):
+        concerns.append(f"{payload['unsupported']} unsupported claim(s) were removed from the report")
+    if payload.get("brief_verified") is False:
+        concerns.append("the plain-language brief did not pass verification")
+    if not concerns:
+        return {"decision": "approve", "by": AGENT,
+                "note": f"Commander approved: confidence {conf} >= {thr}, evidence intact, report and brief verified"}
+    if payload.get("root_cause") and payload.get("rejections_so_far", 0) == 0:
+        return {"decision": "reject", "by": AGENT,
+                "note": "Commander rejected: " + "; ".join(concerns) + ". Find a better-supported cause."}
+    return {"decision": "approve", "by": AGENT,
+            "note": "Commander accepted the best available answer with caveats: " + "; ".join(concerns)}

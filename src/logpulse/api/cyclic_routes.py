@@ -29,7 +29,7 @@ APPROVAL_TIMEOUT_S = 1800
 class CyclicRunRequest(BaseModel):
     dataset_id: str = "openstack_abnormal"
     replay: List[float] = [0.6, 0.8, 1.0]
-    human: str = "web"            # web (you decide in the UI) | reject-once | approve
+    human: str = "web"            # web (you decide in the UI) | commander (Commander decides) | reject-once | approve
     use_llm: bool = True
     max_rounds: int = 80
     time_budget_s: float = 420.0
@@ -74,6 +74,10 @@ def start_run(req: CyclicRunRequest):
                 job["steps"].append(step)
 
     def human_fn(payload: dict) -> dict:
+        if req.human == "commander":
+            from logpulse.cyclic.agents.commander import gate_decision
+
+            return gate_decision(payload)
         if req.human == "approve":
             return {"decision": "approve", "note": "auto-approved (policy)"}
         if req.human == "reject-once":

@@ -79,7 +79,7 @@ export interface CaseFile {
   forecast_scores: Array<{ forecast: string; service: string; p: number; level: string; outcome: number; brier: number; overconfident: boolean }>;
   forecaster_calibration: number;
   memory_matches: Array<Record<string, unknown>>;
-  human_decisions: Array<{ round: number; decision: string; note: string; root_cause: string | null }>;
+  human_decisions: Array<{ round: number; decision: string; note: string; root_cause: string | null; by?: "operator" | "commander" }>;
   rejected_services: string[];
   precursors: Array<{ event_id: number; lift: number; hit_rate: number; support: number; p_value: number; median_lead_minutes: number; template: string; services: string[] }>;
   advice: { sections?: Array<{ heading: string; text: string }>; risk_level?: string; verified?: boolean; removed?: number };

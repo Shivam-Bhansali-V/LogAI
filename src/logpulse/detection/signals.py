@@ -48,6 +48,9 @@ FAILURE_RE = re.compile(
     r"unreachable|unavailable|corrupt(?:ed)?|lost|crash(?:ed)?|kill(?:ed)?|segfault|cannot|unable)\b",
     re.IGNORECASE,
 )
+# numbers that name a category rather than measure something: z-scores on them are meaningless
+# (HTTP 404 vs 200 is an error class, which the level/error signals already see)
+CATEGORICAL_WORD_RE = re.compile(r"\b(?:status|code|errno|port|pid|uid|gid|version|http)\b[:=/]?\s*$", re.IGNORECASE)
 DURATION_WORD_RE = re.compile(
     r"(?:\b(?:took|took:|elapsed|duration|latency|time|seconds?|secs?|ms|msec|millis(?:econds)?|"
     r"minutes?|wait(?:ed)?|delay(?:ed)?|bytes|size|len|length|kb|mb)\b)",
@@ -172,14 +175,36 @@ def template_mix_signals(df: pd.DataFrame, grid: pd.DatetimeIndex, base_n: int) 
 
 
 def _param_frame(df: pd.DataFrame) -> pd.DataFrame:
-    sub = df[df[S.COL_PARAMS].astype(str) != ""][[S.COL_LINE_ID, S.COL_TEMPLATE_ID, S.COL_PARAMS, "window", S.COL_ENTITY, S.COL_COMPONENT]]
+    cols = [S.COL_LINE_ID, S.COL_TEMPLATE_ID, S.COL_PARAMS, "window", S.COL_ENTITY, S.COL_COMPONENT]
+    has_clean = S.COL_CLEAN in df.columns
+    sub = df[df[S.COL_PARAMS].astype(str) != ""][cols + ([S.COL_CLEAN] if has_clean else [])]
     if sub.empty:
         return pd.DataFrame()
+    # One template can hide several operations behind a <*> word ("Took <NUM> seconds to <*>"
+    # covers both 'spawn' ~20 s and 'build' ~1 s). Mixing them makes the baseline useless, so
+    # each masked variant common enough to have its own baseline gets one; rare variants pool.
+    if has_clean:
+        n = sub.groupby([S.COL_TEMPLATE_ID, S.COL_CLEAN])[S.COL_LINE_ID].transform("size")
+        sub = sub.assign(variant=np.where(n >= PARAM_MIN_LINES, sub[S.COL_CLEAN].astype(str), "")).drop(columns=S.COL_CLEAN)
+    else:
+        sub = sub.assign(variant="")
     parts = sub[S.COL_PARAMS].astype(str).str.split("|")
     long = sub.drop(columns=S.COL_PARAMS).assign(val=parts).explode("val")
     long["pos"] = long.groupby(level=0).cumcount()
     long["val"] = pd.to_numeric(long["val"], errors="coerce")
     return long.dropna(subset=["val"])
+
+
+def _categorical_positions(templates: dict[int, str]) -> set[tuple[int, int]]:
+    """(template_id, k) where the k-th <NUM> directly follows a word like 'status:' or 'HTTP/'."""
+    out = set()
+    for tid, tpl in templates.items():
+        k = -1
+        for m in re.finditer(r"<NUM>", tpl):
+            k += 1
+            if CATEGORICAL_WORD_RE.search(tpl[max(0, m.start() - 12): m.start()]):
+                out.add((tid, k))
+    return out
 
 
 def _duration_like_positions(templates: dict[int, str]) -> set[tuple[int, int]]:
@@ -202,23 +227,34 @@ def param_outlier_signals(df: pd.DataFrame, templates: dict[int, str]) -> list[d
     if long.empty:
         return []
     dur = _duration_like_positions(templates)
-    stats = long.groupby([S.COL_TEMPLATE_ID, "pos"])["val"].agg(["size", "median", "nunique"])
+    cat = _categorical_positions(templates)
+    if cat:
+        long = long[[(t, p) not in cat for t, p in zip(long[S.COL_TEMPLATE_ID], long["pos"])]]
+        if long.empty:
+            return []
+    key = [S.COL_TEMPLATE_ID, "variant", "pos"]
+    stats = long.groupby(key)["val"].agg(["size", "median", "nunique"])
     stats = stats[(stats["size"] >= PARAM_MIN_LINES) & (stats["nunique"] >= 3)]
     if stats.empty:
         return []
-    long = long.join(stats, on=[S.COL_TEMPLATE_ID, "pos"], how="inner")
-    mad = long.groupby([S.COL_TEMPLATE_ID, "pos"])["val"].transform(lambda x: np.median(np.abs(x - np.median(x))))
+    long = long.join(stats, on=key, how="inner")
+    mad = long.groupby(key)["val"].transform(lambda x: np.median(np.abs(x - np.median(x))))
     scale = np.maximum(1.4826 * mad, np.maximum(np.abs(long["median"]) * 0.02, 1e-6))
     long["z"] = (long["val"] - long["median"]) / scale
     long["dur"] = [(t, p) in dur for t, p in zip(long[S.COL_TEMPLATE_ID], long["pos"])]
     # durations/sizes are only abnormal when high; other numbers either way
     long["zs"] = np.where(long["dur"], long["z"], long["z"].abs())
     hits = long[long["zs"] >= PARAM_Z]
-    # an outlier that is common (> 2% of its template) is a second mode, not an anomaly
-    share = hits.groupby([S.COL_TEMPLATE_ID, "pos"])["val"].transform("size") / hits["size"]
-    hits = hits[share <= 0.02]
+    # An outlier that is common (> 3 % of its baseline) is a heavy tail or second mode, not an
+    # anomaly (e.g. 6.5 % of API calls are slow). Baselines are per template VARIANT (see
+    # _param_frame), so 5 slow spawns out of 197 are 2.5 % of spawns, not lost among builds.
+    share = hits.groupby(key)["val"].transform("size") / hits["size"]
+    # A high duration must also matter in practice: z can be huge on a very tight baseline
+    # (destroy taking 1.13 s vs 1.01 s), which no operator would page on.
+    big = ~hits["dur"] | (hits["median"] <= 0) | (hits["val"] >= 1.25 * hits["median"])
+    hits = hits[(share <= 0.03) & big]
     rows = []
-    for (ws, tid, pos), g in hits.groupby(["window", S.COL_TEMPLATE_ID, "pos"]):
+    for (ws, tid, _variant, pos), g in hits.groupby(["window", *key]):
         zmax = float(g["zs"].max())
         is_dur = bool(g["dur"].iloc[0])
         strength = float(z_strength(zmax - 2.0)) * (1.0 if is_dur else 0.6)

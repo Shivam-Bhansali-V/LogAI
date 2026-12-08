@@ -25,7 +25,7 @@ def main() -> None:
     ap.add_argument("--dataset", default="openstack_abnormal")
     ap.add_argument("--raw-path", default="")
     ap.add_argument("--replay", default="0.6,0.8,1.0", help="visible fractions of the log, e.g. 0.6,0.8,1.0 (1.0 = no replay)")
-    ap.add_argument("--human", default="reject-once", choices=["approve", "reject-once", "interactive"])
+    ap.add_argument("--human", default="reject-once", choices=["approve", "reject-once", "interactive", "commander"])
     ap.add_argument("--no-llm", action="store_true")
     ap.add_argument("--max-rounds", type=int, default=80)
     ap.add_argument("--time-budget", type=float, default=420.0)

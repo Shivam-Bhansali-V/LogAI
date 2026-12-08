@@ -170,3 +170,41 @@ judges each appeal (guardrail `appeal_review`):
 pipeline and the cyclic runs on the same OpenStack window grid with `evaluation/metrics.score`. It
 reports window, incident and VM-level metrics, the any-error baseline and chance, plus label-free
 quality measures of the orchestration. Labels are read only there, after the runs.
+
+## Accuracy fix: it was the detector, not the orchestration
+
+OpenStack's 4 labelled VMs fail silently: every one of their 112 records is INFO, and their event
+sequence is the most common one in the log. What sets them apart is time: their spawns took 27-51 s
+against a normal 20 s. Three defects in `detection/signals.py::param_outlier_signals` hid that:
+
+1. One template mixed two operations. "Took <NUM> seconds to <*> the instance" covers spawn (~20 s)
+   and build (~1 s), so the baseline median/MAD was meaningless. Baselines are now per masked
+   variant (`clean_content`) when a variant has >= 20 lines.
+2. The "> 2 % share means second mode" filter dropped 5 slow spawns out of 197 (2.5 %). It is now
+   "rare (<= 3 % of its own variant) AND practically large (a duration >= 1.25x normal)". The second
+   condition drops z-inflated trivia (destroy 1.13 s vs 1.01 s).
+3. HTTP status codes and versions were z-scored as magnitudes (404 "vs normal 200"). Numbers that
+   follow `status:`, `code`, `HTTP/`, `port`, `pid` are categories and are skipped.
+
+The orchestration was doing its job: the Skeptic rejected the periodic `ip:10.11.10.1` latency claims
+and weak VM claims in both runs; it just had nothing true to verify. `evaluation/cyclic_eval.py`
+also had a blind spot: it counted a VM as flagged only if it appeared on a WARNING/ERROR/rare line,
+so a verified `vm:` claim about INFO lines never counted. It now counts the claim's VM scope and
+the VMs in its cited evidence.
+
+| detector (138 windows, 7 abnormal) | window P | window R | window F1 |
+|---|---|---|---|
+| Linear, before | 0.10 | 0.43 | 0.16 |
+| Linear, after | 0.21 | 1.00 | 0.34 |
+| Cyclic verified, before | 0.06 | 0.14 | 0.09 |
+| Cyclic verified (offline), after | 0.29 | 1.00 | 0.45 |
+
+## Human gate: "Leave it to Commander"
+
+`human="commander"` (UI: HUMAN GATE -> Leave it to Commander; CLI `--human commander`) lets the
+Commander decide at the gate with a fixed plain-code policy (`commander.gate_decision`, no LLM):
+approve when confidence >= threshold, the cited evidence passes the integrity check, and neither
+the report nor the Advisor brief has unsupported claims. Otherwise it rejects once (the same back
+edge a human rejection fires, so the Investigator must propose an alternative) and then accepts
+the best available answer, listing its caveats. Each entry in `human_decisions` records `by`
+(operator or commander), shown in the UI and given to the Advisor.

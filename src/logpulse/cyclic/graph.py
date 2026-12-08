@@ -155,29 +155,33 @@ def node_human(state: GraphState) -> Dict[str, Any]:
         "recommendations": [f"{r['title']} -> {r['target']}" for r in rep.get("recommendations", [])],
         "rejections_so_far": case.human_rejections,
         "plain": case.advice.get("sections", []), "risk_level": case.advice.get("risk_level"),
+        "threshold": case.budget.confidence_threshold, "integrity_ok": rep.get("integrity_ok", True),
+        "unsupported": (rep.get("report_validation") or {}).get("unsupported", 0),
+        "brief_verified": case.advice.get("verified") if case.advice else None,
     })
     decision = decision if isinstance(decision, dict) else {"decision": str(decision)}
     verdict = str(decision.get("decision", "approve")).lower()
     note = str(decision.get("note", ""))[:400]
+    by = "commander" if decision.get("by") == "commander" else "operator"
     case.round += 1
-    case.human_decisions.append({"round": case.round, "decision": verdict, "note": note,
+    case.human_decisions.append({"round": case.round, "decision": verdict, "note": note, "by": by,
                                  "root_cause": (rep.get("root_cause") or {}).get("service")})
     hyp = next((h for h in case.by_kind(HYPOTHESIS, {VERIFIED})), None)
     if verdict.startswith("rej") and hyp is not None and case.human_rejections < 2:
         # back edge 7: the operator's note reopens the root-cause claim; Investigator must propose an alternative
         case.human_rejections += 1
         case.rejected_services = list(dict.fromkeys(case.rejected_services + [hyp.scope]))
-        hyp.data["reopen_reason"] = f"human rejected the action: {note}"
-        case.set_status(hyp.id, REOPENED, "human", note or "operator rejected the recommended action")
+        hyp.data["reopen_reason"] = f"{by} rejected the action at the gate: {note}"
+        case.set_status(hyp.id, REOPENED, "human", note or f"{by} rejected the recommended action")
         case.post(REQ_ALTERNATIVE, "human", "investigator", hyp.id, note=note)
         case.report_ready = False
-        action = f"operator REJECTED ({note}); root cause {hyp.scope} reopened"
+        action = f"{by} REJECTED ({note}); root cause {hyp.scope} reopened"
     else:
         case.done = True
         approved = not verdict.startswith("rej")
         if hyp is not None:
             memory.remember(case, hyp.scope, hyp.data.get("templates", []), approved, hyp.confidence)
-        action = f"operator {'APPROVED' if approved else 'rejected (no further alternative)'}" + (f": {note}" if note else "")
+        action = f"{by} {'APPROVED' if approved else 'rejected (no further alternative)'}" + (f": {note}" if note else "")
     case.trace.append(StepTrace(step=case.round, agent="human", action=action, reason=case.next_reason))
     return _save(case)
 
@@ -221,7 +225,8 @@ def run_case(
     step_cb: Optional[Callable[[dict], None]] = None,
     run_id: str = "",
 ) -> CaseFile:
-    """human: 'approve' | 'reject-once' (simulated operator rejects the first action) | 'interactive' (stdin)."""
+    """human: 'approve' | 'reject-once' (simulated operator rejects the first action) | 'interactive' (stdin)
+    | 'commander' (the Commander decides at the gate by a fixed policy, see commander.gate_decision)."""
     cfg0 = load_config(dataset_id=dataset_id, raw_path=raw_path or None)
     raw = str(cfg0["paths"]["raw_log"])
     run_id = run_id or f"{dataset_id}-{time.strftime('%Y%m%d-%H%M%S')}"
@@ -236,6 +241,10 @@ def run_case(
     def decide(payload: dict) -> dict:
         if human_fn:
             return human_fn(payload)
+        if human == "commander":
+            from logpulse.cyclic.agents.commander import gate_decision
+
+            return gate_decision(payload)
         if human == "interactive":
             print("\n=== HUMAN APPROVAL ===\n" + json.dumps(payload, indent=2))
             ans = input("approve / reject? ").strip().lower() or "approve"

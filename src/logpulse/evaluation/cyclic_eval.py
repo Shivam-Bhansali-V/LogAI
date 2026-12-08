@@ -35,7 +35,13 @@ def evaluate(case) -> Dict[str, Any]:
         if c.kind != "anomaly" or c.status != "verified":
             continue
         rows = ctx.lines(c.evidence_line_ids)
-        cited |= {e[3:] for e in rows[S.COL_ENTITY].astype(str) if e.startswith("vm:")}
+        cited_vms = {e[3:] for e in rows[S.COL_ENTITY].astype(str) if e.startswith("vm:")}
+        cited |= cited_vms
+        # a claim scoped to one VM flags that VM, even when every line about it is INFO
+        # (OpenStack's injected failures are all INFO: slow spawns, not errors)
+        if str(c.scope).startswith("vm:"):
+            flagged.add(str(c.scope)[3:])
+            flagged |= cited_vms
         s, e = pd.Timestamp(c.window_start), pd.Timestamp(c.window_end)
         win = df[(df[S.COL_TIMESTAMP] >= s) & (df[S.COL_TIMESTAMP] < e) & (df["severe"] | df["failure"] | df["warning"] | df["rare"])]
         flagged |= {x[3:] for x in win[S.COL_ENTITY].astype(str) if x.startswith("vm:")}

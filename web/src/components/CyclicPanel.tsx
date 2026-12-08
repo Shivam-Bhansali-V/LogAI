@@ -282,7 +282,7 @@ export function CyclicPanel({ datasetId }: { datasetId: string }) {
         <div className="flex flex-wrap items-end gap-3">
           {[
             { label: "REPLAY", value: replay, set: setReplay, options: [["0.6,0.8,1.0", "60 → 80 → 100 %"], ["0.5,1.0", "50 → 100 %"], ["1.0", "single pass"]] },
-            { label: "HUMAN GATE", value: human, set: setHuman, options: [["web", "You decide (in browser)"], ["reject-once", "Simulated: reject once"], ["approve", "Auto-approve"]] },
+            { label: "HUMAN GATE", value: human, set: setHuman, options: [["web", "Human: you decide"], ["commander", "Leave it to Commander"], ["reject-once", "Simulated: reject once"], ["approve", "Auto-approve"]] },
           ].map((f) => (
             <div key={f.label} className="flex flex-col gap-1">
               <Label>{f.label}</Label>
@@ -515,6 +515,7 @@ export function CyclicPanel({ datasetId }: { datasetId: string }) {
                       {c.human_decisions.map((h, i) => (
                         <li key={i} className="text-[12px] flex gap-2">
                           <span className={`font-mono-tech font-bold uppercase ${h.decision.startsWith("rej") ? "text-[#DC2626]" : "text-[#059669]"}`}>{h.decision}</span>
+                          <span className="font-mono-tech text-[10px] uppercase text-[#475569] border border-[#CBD5E1] px-1 self-start">{h.by === "commander" ? "commander" : "operator"}</span>
                           <span>
                             {h.root_cause} — {h.note}
                           </span>
