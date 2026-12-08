@@ -1,0 +1,64 @@
+# config/dependencies.yaml
+# Service / component dependency topology & rule-based remediation playbooks.
+# Used by Agent 3 (Correlation & Root Cause) and Agent 5 (Advisor).
+
+environments:
+  default:
+    environment: "production-cluster"
+    version: "v2.4.1"
+
+dependencies:
+  # BGL supercomputer components
+  KERNEL: ["APP", "MMCS", "CIOD", "DISCOVERY"]
+  HARDWARE: ["KERNEL", "APP", "LINKCARD"]
+  LINKCARD: ["KERNEL", "MMCS"]
+  MMCS: ["CIOD", "APP"]
+  CIOD: ["APP"]
+  # HDFS components
+  "dfs.DataNode": ["dfs.FSNamesystem", "dfs.DataNode$DataXceiver"]
+  "dfs.DataNode$DataXceiver": ["dfs.DataNode$PacketResponder"]
+  "dfs.FSNamesystem": ["dfs.FSDataset"]
+  # OpenStack components
+  "nova.compute.manager": ["nova.virt.libvirt.driver", "nova.osapi_compute.wsgi.server"]
+  "nova.virt.libvirt.driver": ["nova.network.neutronv2.api"]
+  "nova.scheduler.filter_scheduler": ["nova.compute.manager"]
+  # Distributed / Generic web & cluster services
+  "httpd": ["mod_jk", "workerEnv"]
+  "Remoting": ["executor.CoarseGrainedExecutorBackend", "spark.BlockManager"]
+  "sshd": ["pam_unix"]
+
+playbooks:
+  - id: "PB-01"
+    name: "Restart Degraded Service / Worker"
+    triggers: ["error_spike", "timeout", "crash", "fatal"]
+    action: "Perform rolling restart of the earliest-onset affected component and drain active tasks gracefully."
+    expected_impact: "Clears wedged worker threads / socket pools within 2-5 minutes."
+    base_confidence: 0.84
+
+  - id: "PB-02"
+    name: "Inspect Upstream Hardware / Kernel Dependency"
+    triggers: ["kernel", "hardware", "parity", "link", "network", "downstream"]
+    action: "Isolate upstream root-cause node/service identified in the evidence graph and run hardware/link diagnostics."
+    expected_impact: "Stops cascading failures across dependent downstream services."
+    base_confidence: 0.88
+
+  - id: "PB-03"
+    name: "Scale Capacity & Clear Retry Queue"
+    triggers: ["volume_shift", "retry", "queue", "overload", "connection"]
+    action: "Increase worker pool / replica count by 25-50% and flush backed-up retry queues with exponential backoff."
+    expected_impact: "Reduces tail latency and prevents retry storms from saturating compute."
+    base_confidence: 0.79
+
+  - id: "PB-04"
+    name: "Rollback Recent Deployment / Config Change"
+    triggers: ["rare_template", "new_template", "exception", "drift"]
+    action: "Correlate newly emerging log templates against recent config/release hashes and prepare immediate rollback."
+    expected_impact: "Eliminates regression-induced error modes before full outage."
+    base_confidence: 0.76
+
+  - id: "PB-05"
+    name: "Routine Monitoring & Baseline Watch"
+    triggers: ["healthy", "low_risk"]
+    action: "No urgent intervention required; continue automated 1m/5m window monitoring and archive baseline."
+    expected_impact: "Maintains normal SLO posture without unnecessary alert fatigue."
+    base_confidence: 0.92

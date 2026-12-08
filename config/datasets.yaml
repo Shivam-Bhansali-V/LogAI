@@ -1,0 +1,158 @@
+# config/datasets.yaml
+# Registry of supported datasets & universal regex parser configurations.
+# Any unlisted file uploaded by a user falls back to the "generic" auto-detect adapter.
+
+datasets:
+  bgl_2k:
+    name: "BGL Supercomputer (2K Sample)"
+    adapter: bgl
+    path: data/raw/bgl/BGL_2k.log
+    description: "Blue Gene/L supercomputer logs with hardware/kernel alert labels."
+    window_minutes: 5
+    labeled: true
+
+  bgl_full:
+    name: "BGL Supercomputer (500K Subset)"
+    adapter: bgl
+    path: data/raw/bgl/BGL.log
+    max_lines: 500000
+    description: "First 500K lines of the 4.7M-line Blue Gene/L supercomputer log."
+    window_minutes: 5
+    labeled: true
+
+  openstack:
+    name: "OpenStack Cloud (Full Labeled)"
+    adapter: openstack
+    path: data/raw/openstack
+    description: "CloudLab OpenStack Nova logs (normal + injected abnormal VM failures)."
+    window_minutes: 1
+    labeled: true
+
+  openstack_2k:
+    name: "OpenStack Cloud (2K Sample)"
+    adapter: openstack
+    path: data/raw/loghub_2k/OpenStack_2k.log
+    description: "OpenStack Nova API and compute manager 2K log slice."
+    window_minutes: 1
+    labeled: false
+
+  hdfs_2k:
+    name: "HDFS v1 (2K Sample)"
+    adapter: hdfs
+    path: data/raw/hdfs/HDFS_2k.log
+    description: "Hadoop Distributed File System block-level trace logs."
+    window_minutes: 5
+    labeled: false
+
+  hdfs_synthetic:
+    name: "HDFS Failure Ramp (Synthetic 25K)"
+    adapter: hdfs
+    path: data/raw/hdfs/hdfs_synthetic.log
+    label_path: data/raw/hdfs/anomaly_label_synthetic.csv
+    description: "Synthetic HDFS-style log with injected error ramps, rare templates, and block timeouts."
+    window_minutes: 1
+    labeled: true
+    synthetic: true
+
+  spark_2k:
+    name: "Apache Spark (2K Sample)"
+    adapter: regex
+    path: data/raw/loghub_2k/Spark_2k.log
+    description: "Spark executor & driver cluster logs."
+    window_minutes: 1
+    labeled: false
+    parser:
+      pattern: '^(?P<timestamp>\d{2}/\d{2}/\d{2}\s+\d{2}:\d{2}:\d{2})\s+(?P<level>\w+)\s+(?P<component>[^:]+):\s*(?P<content>.*)$'
+      ts_format: "%y/%m/%d %H:%M:%S"
+
+  hadoop_2k:
+    name: "Hadoop MapReduce (2K Sample)"
+    adapter: regex
+    path: data/raw/loghub_2k/Hadoop_2k.log
+    description: "Hadoop YARN / MapReduce job container logs."
+    window_minutes: 1
+    labeled: false
+    parser:
+      pattern: '^(?P<timestamp>\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2},\d+)\s+(?P<level>\w+)\s+\[(?P<thread>[^\]]+)\]\s+(?P<component>[^:]+):\s*(?P<content>.*)$'
+      ts_format: "%Y-%m-%d %H:%M:%S,%f"
+
+  zookeeper_2k:
+    name: "Apache ZooKeeper (2K Sample)"
+    adapter: regex
+    path: data/raw/loghub_2k/Zookeeper_2k.log
+    description: "ZooKeeper coordination & quorum election logs."
+    window_minutes: 1
+    labeled: false
+    parser:
+      pattern: '^(?P<timestamp>\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2},\d+)\s+-\s+(?P<level>\w+)\s+\[(?P<component>[^\]]+)\]\s+-\s+(?P<content>.*)$'
+      ts_format: "%Y-%m-%d %H:%M:%S,%f"
+
+  apache_2k:
+    name: "Apache HTTP Server (2K Sample)"
+    adapter: regex
+    path: data/raw/loghub_2k/Apache_2k.log
+    description: "Apache httpd mod_jk worker and error logs."
+    window_minutes: 5
+    labeled: false
+    parser:
+      pattern: '^\[(?P<timestamp>[^\]]+)\]\s+\[(?P<level>\w+)\]\s+(?P<content>.*)$'
+      ts_format: "%a %b %d %H:%M:%S %Y"
+      default_component: "httpd"
+
+  linux_2k:
+    name: "Linux Syslog (2K Sample)"
+    adapter: regex
+    path: data/raw/loghub_2k/Linux_2k.log
+    description: "Linux host authentication, kernel, and daemon syslog."
+    window_minutes: 5
+    labeled: false
+    parser:
+      pattern: '^(?P<timestamp>[A-Z][a-z]{2}\s+\d+\s+\d{2}:\d{2}:\d{2})\s+(?P<node>\S+)\s+(?P<component>[^:\[]+)(?:\[\d+\])?:\s*(?P<content>.*)$'
+      ts_format: "%b %d %H:%M:%S"
+      default_year: 2005
+
+  hpc_2k:
+    name: "HPC Cluster (2K Sample)"
+    adapter: regex
+    path: data/raw/loghub_2k/HPC_2k.log
+    description: "High performance compute cluster node and boot logs."
+    window_minutes: 5
+    labeled: false
+    parser:
+      pattern: '^\d+\s+(?P<node>\S+)\s+(?P<component>\S+)\s+\S+\s+(?P<timestamp>\d+)\s+\d+\s+(?P<content>.*)$'
+      ts_format: "epoch"
+
+  openssh_2k:
+    name: "OpenSSH Auth (2K Sample)"
+    adapter: regex
+    path: data/raw/loghub_2k/OpenSSH_2k.log
+    description: "OpenSSH daemon login & intrusion attempt logs."
+    window_minutes: 5
+    labeled: false
+    parser:
+      pattern: '^(?P<timestamp>[A-Z][a-z]{2}\s+\d+\s+\d{2}:\d{2}:\d{2})\s+(?P<node>\S+)\s+(?P<component>[^\[]+)(?:\[\d+\])?:\s*(?P<content>.*)$'
+      ts_format: "%b %d %H:%M:%S"
+      default_year: 2024
+
+  thunderbird_2k:
+    name: "Thunderbird Supercomputer (2K)"
+    adapter: regex
+    path: data/raw/loghub_2k/Thunderbird_2k.log
+    description: "Thunderbird supercomputer alert & syslog trace."
+    window_minutes: 5
+    labeled: true
+    parser:
+      pattern: '^(?P<label>\S+)\s+(?P<timestamp>\d+)\s+\S+\s+(?P<node>\S+)\s+\S+\s+\S+\s+(?P<component>[^:\[]+)(?:\[\d+\])?:\s*(?P<content>.*)$'
+      ts_format: "epoch"
+
+  android_2k:
+    name: "Android Framework (2K Sample)"
+    adapter: regex
+    path: data/raw/loghub_2k/Android_2k.log
+    description: "Android system framework & ActivityManager logs."
+    window_minutes: 1
+    labeled: false
+    parser:
+      pattern: '^(?P<timestamp>\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\.\d+)\s+\d+\s+\d+\s+(?P<level>[VDIWEF])\s+(?P<component>[^:]+):\s*(?P<content>.*)$'
+      ts_format: "%m-%d %H:%M:%S.%f"
+      default_year: 2024

@@ -1,0 +1,73 @@
+# config/config.yaml
+# Central configuration for LogPulse (Day 1 + Day 2 + LangGraph + API).
+
+active_dataset: bgl_2k
+
+paths:
+  raw_dir: data/raw
+  raw_log: data/raw/bgl/BGL_2k.log
+  processed_dir: data/processed
+  cache_dir: data/cache
+  parsed: data/processed/parsed.parquet
+  templates: data/processed/templates.json
+  drain_state: data/processed/drain_state.bin
+  features: data/processed/features.parquet
+  findings: data/processed/findings.json
+  run_summary: data/processed/run_summary.json
+  candidates: data/processed/candidates.json
+  eda_summary: data/processed/eda_summary.json
+  daily_metrics: data/processed/daily_metrics.parquet
+  verified: data/processed/verified.json
+  validation: data/processed/validation.json
+  correlation: data/processed/correlation.json
+  evidence_graph: data/processed/evidence_graph.json
+  prediction: data/processed/prediction.json
+  recommendations: data/processed/recommendations.json
+  orchestrator_state: data/processed/orchestrator_state.json
+  labels: data/processed/labels.parquet          # ground truth, read only by scripts/evaluate.py
+  run_meta: data/processed/run_meta.json
+  signals: data/processed/signals.parquet
+  precursors: data/processed/precursors.json
+  verification: data/processed/verification.json
+  evaluation: data/processed/evaluation.json
+
+reader:
+  chunk_size: 200000
+  max_lines: 500000
+
+template_mining:
+  depth: 4
+  sim_th: 0.5
+  max_children: 100
+
+semantic_merge:
+  model_name: all-MiniLM-L6-v2
+  eps: 0.15
+  min_samples: 1
+  use_embeddings: false   # fast deterministic TF-IDF/token fallback if offline; set true to load MiniLM
+
+features:
+  window_minutes: auto    # adaptive: about target_windows windows per file (1 min minimum)
+  target_windows: 150
+
+doctor:
+  z_threshold: 2.5
+  contamination: 0.05
+  n_estimators: 200
+  random_seed: 42
+
+skeptic:
+  persistence_windows: 2
+  noisy_template_share: 0.65
+
+correlation:
+  window_seconds: 300
+  max_graph_nodes: 45
+  max_timeline_events: 150
+
+prediction:
+  horizon_windows: 3      # predict failure within next 3 windows
+  train_ratio: 0.65       # strict chronological split
+  high_risk_threshold: 0.65
+  medium_risk_threshold: 0.35
+  random_seed: 42
