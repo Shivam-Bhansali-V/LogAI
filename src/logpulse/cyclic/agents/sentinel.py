@@ -1,0 +1,281 @@
+"""Sentinel: detects anomalies, rescans on request, reruns with another baseline in disputes.
+
+Includes the Pathologist stage: before a claim leaves the Sentinel its score must
+pass the evidence threshold and the detector agreement check. The Sentinel
+self-corrects first (revisits the window for more evidence) and only then
+caps the score it could not support.
+"""
+
+from __future__ import annotations
+
+from typing import Any, Dict, List
+
+import numpy as np
+import pandas as pd
+
+from logpulse import state as S
+from logpulse.cyclic import guardrails as G
+from logpulse.cyclic.agents.common import (
+    bad_rate_profile, bump, main_service, new_version, periodic_patterns, scope_mask, scope_rarity, window_lines,
+)
+from logpulse.cyclic.casefile import (
+    ANOMALY, APPEALED, CHALLENGED, REJECTED, REJECTED_FINAL, REOPENED, REQ_FORECAST, REQ_REBUILD, REQ_RESCAN, REQ_SCAN,
+    Appeal, CaseFile, Claim, short_id,
+)
+from logpulse.cyclic.context import RunContext
+import json
+
+from logpulse.detection.doctor import MIN_STRENGTH, TYPE_OF_SIGNAL, _episodes, _finding, fuse_windows
+from logpulse.detection.signals import EXTREME
+
+MAX_NEW_CLAIMS = 8
+AGENT = "sentinel"
+
+
+# ---------------------------------------------------------------- detection
+def _candidate_findings(ctx: RunContext, since: pd.Timestamp | None):
+    sig = ctx.signals
+    if sig.empty:
+        return []
+    fused = fuse_windows(sig)
+    flagged = fused.index[fused["max_strength"] >= MIN_STRENGTH].tolist()
+    out = []
+    for windows in _episodes(flagged, ctx.minutes):
+        if since is not None and windows[-1] <= since:
+            continue
+        rows = sig[sig["window_start"].isin(windows) & (sig["strength"] >= MIN_STRENGTH * 0.5)]
+        out.append(_finding(rows, fused, windows, ctx.minutes))
+    out.sort(key=lambda f: -f.score)
+    return out
+
+
+def _pathologist(case: CaseFile, claim: Claim, ctx: RunContext) -> None:
+    """Self-correcting guardrail loop: check -> revisit evidence -> re-check; cap what stays unsupported."""
+    iters: List[Dict[str, Any]] = []
+    for i in range(case.budget.max_self_corrections + 1):
+        ev_ok = G.evidence_threshold(case, claim, ctx)
+        ag_ok = G.detector_agreement(case, claim, EXTREME)
+        iters.append({"iteration": i + 1, "evidence_ok": ev_ok, "agreement_ok": ag_ok, "evidence": len(claim.evidence_line_ids)})
+        if ev_ok and ag_ok:
+            break
+        if not ev_ok and i < case.budget.max_self_corrections:
+            extra = window_lines(ctx, claim.window_start, claim.window_end, claim.scope, exclude=claim.evidence_line_ids, n=4)
+            if not extra:
+                extra = window_lines(ctx, claim.window_start, claim.window_end, "", exclude=claim.evidence_line_ids, n=4)
+            claim.evidence_line_ids = list(dict.fromkeys(claim.evidence_line_ids + extra))
+            continue
+        break
+    if not (iters[-1]["evidence_ok"] and iters[-1]["agreement_ok"]):
+        cap = 0.45
+        if claim.confidence > cap:
+            claim.data["uncapped_score"] = claim.confidence
+            claim.confidence = cap
+        claim.data["pathologist_flag"] = "score capped: " + ", ".join(
+            k for k, v in (("evidence", iters[-1]["evidence_ok"]), ("agreement", iters[-1]["agreement_ok"])) if not v)
+    case.self_corrections.append({"agent": "pathologist", "claim": claim.id, "round": case.round,
+                                  "iterations": len(iters), "corrected": len(iters) > 1, "trace": iters})
+
+
+def scan(case: CaseFile, ctx: RunContext, since: pd.Timestamp | None, note: str = "") -> List[str]:
+    existing = [(pd.Timestamp(c.window_start), pd.Timestamp(c.window_end)) for c in case.by_kind(ANOMALY)]
+    made: List[str] = []
+    for f in _candidate_findings(ctx, since):
+        ws, we = pd.Timestamp(f.window_start), pd.Timestamp(f.window_end)
+        if any(ws < e and s < we for s, e in existing):
+            continue
+        if len(made) >= MAX_NEW_CLAIMS:
+            case.ingest.setdefault("below_cut_candidates", 0)
+            case.ingest["below_cut_candidates"] += 1
+            continue
+        service = main_service(ctx, f.evidence_line_ids)
+        claim = Claim(
+            id=short_id("A"), kind=ANOMALY, author=AGENT, scope=f.scope, window_start=f.window_start, window_end=f.window_end,
+            confidence=round(float(f.score), 3), evidence_line_ids=list(f.evidence_line_ids),
+            statement=f"{f.type or 'anomaly'} on {f.scope} between {f.window_start} and {f.window_end} (peak {f.peak_window}, score {f.score:.2f})",
+            data={"score": float(f.score), "signals": f.signals, "reasons": f.reasons, "peak_window": f.peak_window,
+                  "type": f.type, "detectors": f.detectors, "service": service,
+                  "signal_line_ids": list(f.evidence_line_ids),
+                  "other_rows": int(len(_rows_in(ctx, f.window_start, f.window_end)) > len(f.signals))},
+            params={"baseline": "past-only robust z (signals)", "min_strength": MIN_STRENGTH, "visible_until": case.visible_until},
+        )
+        _pathologist(case, claim, ctx)
+        case.add_claim(claim)
+        made.append(claim.id)
+    return made
+
+
+def _rows_in(ctx: RunContext, start: str, end: str) -> pd.DataFrame:
+    sig = ctx.signals
+    if sig.empty:
+        return sig
+    return sig[(sig["window_start"] >= pd.Timestamp(start)) & (sig["window_start"] < pd.Timestamp(end))
+               & (sig["strength"] >= MIN_STRENGTH * 0.5)]
+
+
+def _strip_routine(case: CaseFile, ctx: RunContext, c: Claim) -> str:
+    """Skeptic found the claim's main signal is a routine schedule: drop that component, re-scope to what is left."""
+    routine_sig = {"error_spike": "error_rate", "rare_template_burst": "rare_template", "param_outlier": "param_outlier",
+                   "template_mix": "template_mix", "volume_shift": "volume"}.get(c.data.get("type"), "")
+    rows = _rows_in(ctx, c.window_start, c.window_end)
+    routine = set(periodic_patterns(ctx)) | {(c.scope, routine_sig)}
+    rows = rows[[(sc, sg) not in routine for sc, sg in zip(rows["scope"], rows["signal"])]]
+    if rows.empty:
+        return ""
+    ranked = rows.sort_values("strength", ascending=False)
+    top = ranked.drop_duplicates("signal")
+    signals = [{"signal": r["signal"], "strength": round(float(r["strength"]), 3), "why": json.loads(r["detail"]).get("why", "")}
+               for _, r in top.iterrows()]
+    weights: Dict[str, float] = {}
+    for sc, st in zip(rows["scope"], rows["strength"]):
+        if sc and sc != "system":
+            weights[sc] = weights.get(sc, 0.0) + float(st)
+    ids: List[int] = []
+    for d in ranked["detail"]:
+        ids += [int(i) for i in json.loads(d).get("line_ids", []) if int(i) not in ids]
+    old = f"{c.data.get('type')} on {c.scope}"
+    c.scope = max(weights, key=weights.get) if weights else "system"
+    score = 1.0 - float(np.prod([1.0 - s["strength"] for s in signals]))
+    c.data.update({"signals": signals, "score": round(score, 4), "type": TYPE_OF_SIGNAL.get(signals[0]["signal"], "anomaly"),
+                   "detectors": sorted({s["signal"] for s in signals}), "removed_routine": old, "other_rows": 0,
+                   "reasons": [f"{s['signal']}: {s['why']}" for s in signals], "signal_line_ids": ids[:8]})
+    c.evidence_line_ids = ids[:8]
+    c.data["service"] = main_service(ctx, c.evidence_line_ids)
+    c.confidence = round(score, 3)
+    c.statement = f"{c.data['type']} on {c.scope} between {c.window_start} and {c.window_end} (score {score:.2f}; routine {old} removed)"
+    return f"removed routine component ({old}); re-scoped to {c.scope}"
+
+
+# ---------------------------------------------------------------- revisions (back edge 1)
+def _revise(case: CaseFile, ctx: RunContext, c: Claim) -> str:
+    fixes = []
+    text = " ".join(c.challenges).lower()
+    if "periodicity" in text:
+        fix = _strip_routine(case, ctx, c)
+        if not fix:
+            case.set_status(c.id, REJECTED, AGENT, "concedes: nothing but the routine component in this episode")
+            return f"{c.id}: only routine signal; conceded"
+        new_version(case, c, AGENT, fix)
+        return f"revised {c.id}: {fix}"
+    if "persistence" in text:
+        # widen the episode by one window on each side if the neighbours carry signal
+        sig = ctx.signals
+        step = pd.Timedelta(minutes=ctx.minutes)
+        ws, we = pd.Timestamp(c.window_start), pd.Timestamp(c.window_end)
+        near = sig[(sig["window_start"] >= ws - step) & (sig["window_start"] < we + step) & (sig["strength"] >= MIN_STRENGTH * 0.5)] if not sig.empty else sig
+        if not near.empty:
+            c.window_start = str(min(ws, near["window_start"].min()))
+            c.window_end = str(max(we, near["window_start"].max() + step))
+            fixes.append(f"widened episode to {c.window_start}..{c.window_end} with weaker neighbouring signal")
+    if "evidence" in text or "contradiction" in text:
+        bad = window_lines(ctx, c.window_start, c.window_end, c.scope, n=5, bad_only=True)
+        if bad:
+            c.evidence_line_ids = list(dict.fromkeys(bad + c.evidence_line_ids))[:10]
+            fixes.append(f"re-cited {len(bad)} error/warning records from the window")
+    if "rhythm" in text or "agreement" in text:
+        prof = bad_rate_profile(ctx, c.scope, pd.Timestamp(c.window_start), pd.Timestamp(c.window_end), include_rare=True)
+        rar = scope_rarity(ctx, c.scope, float(c.data.get("score", c.confidence)))
+        prof.update(rar)
+        c.data["alt_baseline"] = prof
+        if prof["ratio"] >= 2.0 or rar["share"] <= 0.03:
+            bump(c, +0.05)
+            fixes.append(f"alternative baseline backs it: {prof['inside']} trouble records vs {prof['expected']} expected, "
+                         f"as strong on this scope in {rar['share']:.1%} of windows")
+        else:
+            bump(c, -0.1)
+            fixes.append(f"alternative baseline is weak ({prof['inside']} vs {prof['expected']} expected, "
+                         f"as strong in {rar['share']:.1%} of windows); confidence lowered")
+    if not fixes:
+        bump(c, -0.1)
+        fixes.append("no new evidence found; confidence lowered")
+    c.data["score"] = c.confidence
+    new_version(case, c, AGENT, "; ".join(fixes))
+    return f"revised {c.id}: " + "; ".join(fixes)
+
+
+def _appeal_check(case: CaseFile, ctx: RunContext, c: Claim) -> str:
+    c.appeal_considered = True
+    if c.appeal_used:
+        case.set_status(c.id, REJECTED_FINAL, AGENT, "appeal already used")
+        return f"{c.id}: rejection accepted (appeal used)"
+    new_ev = window_lines(ctx, c.window_start, c.window_end, c.scope, exclude=c.evidence_line_ids, n=4, bad_only=True)
+    if len(new_ev) >= 2:
+        c.appeal_used = True
+        ap = Appeal(id=short_id("AP"), claim_id=c.id, author=AGENT, new_evidence=new_ev,
+                    argument=f"{len(new_ev)} error/warning records in the window were not considered")
+        case.appeals.append(ap)
+        case.set_status(c.id, APPEALED, AGENT, ap.argument)
+        return f"{c.id}: appealed with new evidence L{new_ev}"
+    case.set_status(c.id, REJECTED_FINAL, AGENT, "no new evidence to appeal with")
+    return f"{c.id}: rejection accepted (no new evidence)"
+
+
+# ---------------------------------------------------------------- rescan (back edge 2)
+def _rescan(case: CaseFile, ctx: RunContext, req) -> str:
+    hyp = case.claims.get(req.claim_id)
+    service = req.payload.get("service", "")
+    start, end = pd.Timestamp(req.payload["start"]), pd.Timestamp(req.payload["end"])
+    sub_seconds = int(req.payload.get("sub_seconds", 20))
+    tr = ctx.trouble()
+    tr = tr[(tr[S.COL_TIMESTAMP] >= start - pd.Timedelta(minutes=ctx.minutes)) & (tr[S.COL_TIMESTAMP] < end) & tr["is_bad"]]
+    tr = tr.assign(sub=tr[S.COL_TIMESTAMP].dt.floor(f"{sub_seconds}s"))
+    onsets = tr.groupby(S.COL_COMPONENT)[S.COL_TIMESTAMP].min().sort_values()
+    first_lines = tr.sort_values(S.COL_TIMESTAMP).drop_duplicates(S.COL_COMPONENT)
+    per_sub = tr.groupby(["sub", S.COL_COMPONENT]).size().unstack(fill_value=0)
+    detail = {
+        "service": service, "sub_window_seconds": sub_seconds,
+        "onset_order": [{"service": str(k), "onset": str(v)} for k, v in onsets.head(6).items()],
+        "first_bad_lines": {str(r[S.COL_COMPONENT]): int(r[S.COL_LINE_ID]) for _, r in first_lines.iterrows()},
+        "busiest_sub_window": str(per_sub.sum(axis=1).idxmax()) if not per_sub.empty else "",
+        "service_lines": window_lines(ctx, str(start), str(end), service, n=6, bad_only=True),
+    }
+    if hyp is not None:
+        hyp.data["rescan"] = detail
+    case.post(REQ_REBUILD, AGENT, "investigator", req.claim_id, reason="rescan done")
+    return f"rescanned {service or 'all services'} at {sub_seconds}s resolution; onset order " + \
+        ", ".join(d["service"] for d in detail["onset_order"][:3])
+
+
+# ---------------------------------------------------------------- dispute rerun (back edge 4)
+def dispute_rerun(case: CaseFile, ctx: RunContext, dispute) -> str:
+    a = case.claims[dispute.anomaly_claim]
+    prof = bad_rate_profile(ctx, a.scope if a.scope != "system" else a.data.get("service", ""),
+                            pd.Timestamp(a.window_start), pd.Timestamp(a.window_end), include_rare=True)
+    prof.update(scope_rarity(ctx, a.scope, float(a.data.get("score", a.confidence))))
+    holds = prof["ratio"] >= 2.0 or prof["share"] <= 0.03
+    dispute.notes.append(f"Sentinel rerun with whole-run baseline: {prof['inside']} bad records vs {prof['expected']} "
+                         f"expected (ratio {prof['ratio']}); anomaly {'holds' if holds else 'does not hold'}")
+    a.data["dispute_rerun"] = {**prof, "holds": holds}
+    dispute.stage = "forecaster_rerun"
+    return dispute.notes[-1]
+
+
+# ---------------------------------------------------------------- entry point
+def run(case: CaseFile, focus: Dict[str, Any]) -> str:
+    ctx = RunContext(case)
+    if focus["type"] == "request":
+        req = next(r for r in case.requests if r.id == focus["request_id"])
+        req.status = "done"
+        if req.kind == REQ_SCAN:
+            if not case.ingest.get("schema_checked"):
+                G.schema_validation(case, ctx)
+                case.ingest["schema_checked"] = True
+            since = pd.Timestamp(req.payload["since"]) if req.payload.get("since") else None
+            made = scan(case, ctx, since)
+            case.post(REQ_FORECAST, AGENT, "forecaster", reason="scan finished")
+            req.result = f"{len(made)} anomaly claim(s)"
+            return f"scanned visible log up to {case.visible_until or 'end'}: {len(made)} new anomaly claim(s)"
+        if req.kind == REQ_RESCAN:
+            req.result = _rescan(case, ctx, req)
+            return req.result
+        return f"ignored request {req.kind}"
+    if focus["type"] == "dispute":
+        d = next(x for x in case.disputes if x.id == focus["dispute_id"])
+        return dispute_rerun(case, ctx, d)
+    out = []
+    for cid in focus["ids"]:
+        c = case.claims[cid]
+        if c.status in (CHALLENGED, REOPENED):
+            out.append(_revise(case, ctx, c))
+        elif c.status == REJECTED:
+            out.append(_appeal_check(case, ctx, c))
+    return " | ".join(out)

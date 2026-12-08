@@ -1,5 +1,6 @@
 "use client";
 
+import Link from "next/link";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Activity, AlertTriangle, CheckCircle2, Play, Server, Upload } from "lucide-react";
 import { AdvisorPanel } from "@/components/AdvisorPanel";
@@ -289,6 +290,13 @@ export default function LogPulseConsole() {
                 </button>
               );
             })}
+            <Link
+              href="/cyclic"
+              className="flex items-center gap-2 border-r border-[#CBD5E1] px-5 py-3 font-mono-tech text-xs font-semibold tracking-wider whitespace-nowrap bg-[#1D4ED8] text-white hover:bg-[#0F172A]"
+            >
+              <span className="text-[#BFDBFE]">07</span>
+              <span>CYCLIC AGENT LOOP →</span>
+            </Link>
           </div>
         </nav>
       </section>

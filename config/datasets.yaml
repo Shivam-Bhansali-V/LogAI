@@ -28,6 +28,14 @@ datasets:
     window_minutes: 1
     labeled: true
 
+  openstack_abnormal:
+    name: "OpenStack Cloud (abnormal run, 18K)"
+    adapter: openstack
+    path: data/raw/openstack/openstack_abnormal.log
+    description: "CloudLab OpenStack Nova log with injected VM failures (labels in anomaly_labels.txt, read only by evaluation)."
+    window_minutes: 1
+    labeled: true
+
   openstack_2k:
     name: "OpenStack Cloud (2K Sample)"
     adapter: openstack

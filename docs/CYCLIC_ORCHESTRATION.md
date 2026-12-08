@@ -1,0 +1,145 @@
+# Cyclic, self-correcting orchestration (LangGraph)
+
+`src/logpulse/cyclic/` adds a second orchestrator next to the linear one in
+`src/logpulse/orchestrator/graph.py`. The linear graph runs each stage once. This one
+runs agents in a loop around a plain-code **Router**: every agent step ends back at
+the Router, which reads the open items on a shared **case file** and picks who runs
+next. Claims are challenged, revised, re-checked, reopened and appealed until nothing
+is open. Then the Commander reports and a human approves or rejects.
+
+```text
+python scripts/run_cyclic.py                       # OpenStack abnormal log, replay 60/80/100 %, Groq LLM
+python scripts/run_cyclic.py --human interactive   # you are the operator at the approval gate
+python scripts/run_cyclic.py --no-llm              # fully offline (deterministic fallbacks), ~5 s
+```
+
+Outputs go to `output/cyclic/<run_id>/`: `incident_report.md`, `case_file.json` (the whole
+case, every claim's history), `summary.json`, `evaluation.json`, `graph.mmd`, plus the usual
+ingest artifacts.
+
+## Graph
+
+```mermaid
+graph TD
+  START([start]) --> ingest
+  ingest --> router
+  router -.-> sentinel & investigator & forecaster & skeptic & reality & commander & human
+  sentinel --> router
+  investigator --> router
+  forecaster --> router
+  skeptic --> router
+  reality --> router
+  commander --> router
+  human --> router
+  router -.-> END([end])
+```
+
+The human node uses LangGraph `interrupt()` with a `MemorySaver` checkpointer: the run
+pauses with the report, and resumes with `Command(resume={"decision": ..., "note": ...})`.
+
+## Agents
+
+| Agent | File | Does | Reuses |
+|---|---|---|---|
+| Ingest tools | `graph.py:node_ingest` | Drain3 parsing, features, label-free signals; runs once | `agents/ingestion_agent.py`, `detection/signals.py` |
+| Router | `router.py` | Plain code. Picks the next agent from open items | — |
+| Sentinel (+ Pathologist) | `agents/sentinel.py` | Anomaly claims, rescans, dispute reruns; Pathologist guardrails before a claim leaves | `detection/doctor.py` |
+| Investigator (+ Memory Agent) | `agents/investigator.py`, `agents/memory.py` | Root-cause hypothesis on a learned "precedes" graph, testable prediction, arbitration, alternatives | `correlation/detective.py` |
+| Forecaster | `agents/forecaster.py` | Per-service risk forecasts, falsification tests, scoring past forecasts, recalibration | — |
+| Skeptic | `agents/skeptic.py` | Re-runs every check on every new/revised claim | `detection/skeptic.py` checks |
+| Commander | `agents/commander.py` | Appeals, REOPEN review, validated final report | `verify/verifier.py`, playbooks |
+| Reality | `graph.py:node_reality` | Replay: reveals the next log window | — |
+| Human | `graph.py:node_human` | Approve / reject via `interrupt()` | — |
+
+## Case file and claim lifecycle
+
+`casefile.py` holds claims (`anomaly`, `hypothesis`, `forecast`), requests between agents,
+disputes, appeals, guardrail events, self-correction records and the trace. Claim statuses:
+
+```text
+new ──► verified ──► reopened ──► revised ──► verified …
+ └► challenged ──► revised ──► (Skeptic again)
+ └► rejected ──► appealed ──► verified | rejected_final
+ awaiting_detail ──► revised      (after a Sentinel rescan)
+```
+
+`ALLOWED_TRANSITIONS` is the Router's **decision policy**: `CaseFile.set_status` refuses
+anything else and logs a guardrail event either way.
+
+## Router priority
+
+1. stop guards (round limit, time budget) → Commander writes a low-confidence report, then END
+2. open requests between agents (FIFO)
+3. disputes
+4. claims needing the Skeptic (new or revised)
+5. challenged claims → their author
+6. reopened claims → their author
+7. rejected claims not yet considered for appeal → author; open appeals → Commander
+8. replay windows left → Reality
+9. nothing open → Commander; report ready → human
+
+## Back edges
+
+| # | Back edge | Where |
+|---|---|---|
+| 1 | Skeptic → author → Skeptic | `skeptic.run` sets `challenged`; `sentinel._revise`, `investigator.revise`, `forecaster._revise` produce a new version; revision cap → `rejected` |
+| 2 | Investigator → Sentinel → Investigator | `investigator._after_build` posts `rescan` when the margin is thin; `sentinel._rescan` (20 s sub-windows); `investigator.rebuild` |
+| 3 | Investigator → Forecaster | every hypothesis carries a prediction ("if X, Y degrades within N min"); `forecaster.test_prediction` raises or lowers confidence |
+| 4 | Sentinel ⇄ Forecaster dispute | `forecaster.detect_disputes`; `sentinel.dispute_rerun` (whole-run baseline), `forecaster.dispute_rerun` (2× lookback), `investigator.arbitrate`; loser goes back to the Skeptic |
+| 5 | Commander → any agent | `commander.review`: confidence below threshold, recommendation without evidence, conflicting verified claims → `reopened` (low confidence triggers a 10 s deep rescan) |
+| 6 | Author → appeal | rejected claims go back to the author once; appeal only with new records; `commander.decide_appeals` |
+| 7 | Human → Commander → agents | `node_human`: rejection reopens the root cause, the service is excluded, `investigator.alternative` proposes another |
+| 8 | Reality → Forecaster → Skeptic | `node_reality` advances `visible_until`; `forecaster.score` (Brier), overconfidence → `recalibrate`; new scan; verified hypotheses re-evaluated |
+
+Agents only see records up to `visible_until` (`context.RunContext`), so replay really hides the future.
+
+## Guardrails
+
+| Agent | Guardrail | Code |
+|---|---|---|
+| Sentinel | Schema validation | `guardrails.schema_validation` (null timestamps, empty content, unknown levels, duplicate ids, adapter rejects) |
+| Sentinel | Data integrity | `integrity_snapshot` (SHA-256 of the raw log at ingest) + `verify_integrity` at report time (file unchanged, every cited record matches the original text) |
+| Sentinel | PII masking | `mask_pii`, applied to every LLM prompt (emails, IPs, secrets, API keys, OpenStack account ids, card-like numbers) |
+| Pathologist | Evidence threshold | `evidence_threshold` (≥ 2 visible evidence records, score ≥ 0.3) |
+| Pathologist | Detector agreement | `detector_agreement` (≥ 2 independent detectors or one extreme) |
+| Investigator | Evidence requirement | `evidence_requirement` (every cited record exists and is visible) |
+| Memory Agent | Historical verification | `historical_verification` (template overlap ≥ 0.35 and the remembered root cause exists in this log) |
+| Skeptic | Contradiction check | `skeptic._check_anomaly` (cited records vs window/scope), `_check_hypothesis` (onset order, trouble inside the incident), `_verify_objection` |
+| Router | Decision policy | `CaseFile.set_status` + `ALLOWED_TRANSITIONS` |
+| Findings | Report validation | `commander.write_report`: the plain-code Verifier checks every number, line id, service and timestamp of the summary |
+
+## Self-correction (closed loop)
+
+Every agent checks its own output before handing it on:
+
+* **LLM text** (`llm.self_correcting_text`, used by the Investigator narrative and Commander summary):
+  draft → plain-code Verifier → the exact unsupported claims go back to the model as critique → redraft,
+  up to `max_self_corrections`; whatever is still unsupported is removed.
+* **Pathologist** (`sentinel._pathologist`): evidence threshold fails → revisit the window for more records → re-check; a score that stays unsupported is capped.
+* **Investigator** (`investigator._evidence_loop`): unknown line ids are dropped and replaced from the log, then re-checked.
+* **LLM Skeptic**: the LLM may only *propose* typed objections (`onset_order`, `routine_evidence`, …) citing records;
+  `skeptic._verify_objection` confirms them in plain code before they can block a claim. Unconfirmed ones are kept as advisory notes.
+
+Every loop is recorded in `case.self_corrections` and summarised in the report.
+
+## LLM
+
+Groq, `GROQ_MODEL` (default `openai/gpt-oss-120b`, `reasoning_effort=low`), key in `.env`
+(git-ignored). LLM calls: Investigator narrative and alternative selection, Skeptic critique,
+Commander summary. Everything has a deterministic fallback; `--no-llm` runs fully offline.
+
+## Dataset
+
+`openstack_abnormal` (`data/raw/openstack/openstack_abnormal.log`, 18,434 lines) from the
+LogHub OpenStack archive (Zenodo record 8196385). `anomaly_labels.txt` lists four VM ids with
+injected failures. Only `evaluation/cyclic_eval.py` reads it, after the run (see `docs/CONTRACT.md`).
+
+## Known limits
+
+* The injected OpenStack failures are INFO-level per-VM workflow anomalies. The window-level signals
+  this repo uses do not pick them up well; on the abnormal log, no labelled VM is in a verified anomaly
+  window yet (`evaluation.json`). The orchestration does surface one labelled VM when it strips the
+  routine 10-minute `ip:10.11.10.1` pattern, but that claim is too weak to pass the Skeptic.
+  A per-instance sequence detector would be the next step.
+* With the LLM on, a run takes about 2–3 minutes (about 20 Groq calls); offline it takes about 5 seconds.
+* `MemorySaver` keeps checkpoints in memory only; a persistent checkpointer is needed to resume across processes.

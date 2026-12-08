@@ -18,6 +18,7 @@ from logpulse.agents.advisor_agent import answer_question
 from logpulse.config import PROJECT_ROOT, load_config, load_datasets_registry
 from logpulse.correlation.evidence_store import EvidenceStore
 from logpulse.orchestrator.graph import export_mermaid, run_pipeline
+from logpulse.api.cyclic_routes import router as cyclic_router
 
 app = FastAPI(
     title="LogPulse Predictive Incident Intelligence API",
@@ -32,6 +33,8 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+app.include_router(cyclic_router)
 
 # In-memory background job tracker to avoid HTTP proxy timeouts on large datasets.
 _JOBS_LOCK = threading.Lock()

@@ -32,3 +32,9 @@ output/
 !input/.gitkeep
 !output/.gitkeep
 *.tmp
+
+# Cyclic orchestration runtime memory
+data/memory/*
+
+# TypeScript incremental build cache
+*.tsbuildinfo
