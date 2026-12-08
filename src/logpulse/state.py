@@ -49,6 +49,9 @@ class Finding:
     verdict: str = ""
     skeptic_notes: List[str] = field(default_factory=list)
     peak_window: str = ""
+    type: str = ""
+    signals: List[Dict[str, Any]] = field(default_factory=list)
+    evidence_line_ids: List[int] = field(default_factory=list)
 
     def to_dict(self) -> dict:
         return asdict(self)

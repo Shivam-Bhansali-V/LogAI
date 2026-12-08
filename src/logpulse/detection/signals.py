@@ -1,0 +1,314 @@
+"""Agent 2 (Doctor, part 1): label-free detection signals -> one common signal table.
+
+Every detector returns rows with the same schema (docs/CONTRACT.md):
+
+    window_start | signal | score | strength | scope | key | detail
+
+score is detector-native (a robust z or a count); strength maps it to 0..1 so
+signals can be compared and fused. strength >= EXTREME means the signal alone
+is strong enough for the Skeptic to confirm an episode.
+
+Signals:
+  error_rate     robust past-only z of severe/failure lines per window
+  rare_template  records whose template was seen fewer than RARE_BELOW times
+                 before (online, no look-ahead), after a warm-up
+  template_mix   PCA residual (SPE) of the per-window template mix
+  param_outlier  numbers far outside their template's normal range (durations,
+                 sizes); catches failures that never log an error
+  volume         robust z of line volume (spikes and drops)
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import time
+
+import numpy as np
+import pandas as pd
+import pyarrow.parquet as pq
+
+from logpulse import state as S
+from logpulse.config import load_config
+from logpulse.logger import get_logger
+from logpulse.runmeta import window_minutes
+
+log = get_logger("signals")
+
+SIGNAL_COLUMNS = ["window_start", "signal", "score", "strength", "scope", "key", "detail"]
+EXTREME = 0.9
+BASELINE_HOURS = 24
+RARE_BELOW = 5
+MAX_EVIDENCE = 8
+PARAM_MIN_LINES = 20
+PARAM_Z = 5.0
+
+FAILURE_RE = re.compile(
+    r"\b(?:fail(?:ed|ure|ing)?|error|exception|fatal|panic|abort(?:ed)?|timed? ?out|refused|denied|"
+    r"unreachable|unavailable|corrupt(?:ed)?|lost|crash(?:ed)?|kill(?:ed)?|segfault|cannot|unable)\b",
+    re.IGNORECASE,
+)
+DURATION_WORD_RE = re.compile(
+    r"(?:\b(?:took|took:|elapsed|duration|latency|time|seconds?|secs?|ms|msec|millis(?:econds)?|"
+    r"minutes?|wait(?:ed)?|delay(?:ed)?|bytes|size|len|length|kb|mb)\b)",
+    re.IGNORECASE,
+)
+
+
+def z_strength(z: float | np.ndarray) -> np.ndarray:
+    """z = 3 -> 0.17, z = 8 -> 1.0 (Team-agreed mapping, same as the evaluation docs)."""
+    return np.clip((np.asarray(z, dtype=float) - 2.0) / 6.0, 0.0, 1.0)
+
+
+def baseline_windows(n_windows: int, minutes: int) -> int:
+    full = max(4, int(BASELINE_HOURS * 60 / max(1, minutes)))
+    if n_windows >= full * 3:
+        return full
+    return max(3, min(full, n_windows // 5))
+
+
+def robust_past_z(series: pd.Series, base_n: int, floor: float) -> tuple[pd.Series, pd.Series]:
+    """Robust z of each window against the median/MAD of the previous base_n windows only."""
+    past = series.shift(1)
+    roll = past.rolling(base_n, min_periods=max(2, base_n // 3))
+    med = roll.median()
+    mad = roll.apply(lambda x: np.median(np.abs(x - np.median(x))), raw=True)
+    scale = np.maximum(1.4826 * mad, floor)
+    return ((series - med) / scale).fillna(0.0), med
+
+
+def _row(ws, signal, score, strength, scope, key, detail: dict) -> dict:
+    return {
+        "window_start": ws,
+        "signal": signal,
+        "score": round(float(score), 3),
+        "strength": round(float(strength), 3),
+        "scope": str(scope),
+        "key": str(key),
+        "detail": json.dumps(detail, default=str),
+    }
+
+
+def _top_scope(g: pd.DataFrame) -> str:
+    for col in (S.COL_ENTITY, S.COL_COMPONENT):
+        vc = g[col].astype(str)
+        vc = vc[vc != ""].value_counts()
+        if len(vc) and vc.iloc[0] >= 0.5 * len(g):
+            return vc.index[0]
+    return "system"
+
+
+def error_rate_signals(df: pd.DataFrame, grid: pd.DatetimeIndex, base_n: int) -> list[dict]:
+    bad = df[df["is_bad"]]
+    per = df.groupby("window").agg(n=("is_bad", "size"), bad=("is_bad", "sum")).reindex(grid, fill_value=0)
+    rate = per["bad"] / per["n"].replace(0, np.nan)
+    z_rate, med_rate = robust_past_z(rate.fillna(0.0), base_n, floor=0.02)
+    z_cnt, med_cnt = robust_past_z(per["bad"].astype(float), base_n, floor=1.0)
+    z = np.maximum(z_rate, z_cnt)
+    rows = []
+    for ws in grid[(z >= 3.0) & (per["bad"] > 0)]:
+        g = bad[bad["window"] == ws]
+        rows.append(_row(ws, "error_rate", z[ws], z_strength(z[ws]), _top_scope(g), "ALL", {
+            "bad_lines": int(per.at[ws, "bad"]), "lines": int(per.at[ws, "n"]),
+            "rate": round(float(rate.get(ws, 0) or 0), 4), "normal_rate": round(float(med_rate.get(ws, 0) or 0), 4),
+            "line_ids": g[S.COL_LINE_ID].head(MAX_EVIDENCE).tolist(),
+            "why": f"{int(per.at[ws, 'bad'])} error/failure lines ({float(rate.get(ws, 0) or 0):.1%}) vs normal "
+                   f"{float(med_rate.get(ws, 0) or 0):.1%} (robust z {z[ws]:.1f})",
+        }))
+    return rows
+
+
+def rare_template_signals(df: pd.DataFrame, warmup_end: pd.Timestamp) -> list[dict]:
+    seen_before = df.groupby(S.COL_EVENT_ID, observed=True).cumcount()
+    rare = df[(seen_before < RARE_BELOW) & (df[S.COL_TIMESTAMP] >= warmup_end)].copy()
+    rare["new"] = seen_before[rare.index] == 0
+    rows = []
+    for ws, g in rare.groupby("window"):
+        n_new = int(g["new"].sum())
+        new_bad = bool((g["new"] & g["is_bad"]).any())
+        strength = min(0.7, 0.25 + 0.1 * np.log1p(len(g)))
+        if new_bad:
+            strength = EXTREME  # a never-seen-before failure message is strong on its own
+        rows.append(_row(ws, "rare_template", len(g), strength, _top_scope(g), "ALL", {
+            "rare_lines": int(len(g)), "new_templates": n_new, "new_failure_template": new_bad,
+            "events": g[S.COL_EVENT_ID].astype(int).value_counts().head(5).to_dict(),
+            "line_ids": g.sort_values("is_bad", ascending=False)[S.COL_LINE_ID].head(MAX_EVIDENCE).tolist(),
+            "why": f"{len(g)} records from rare templates ({n_new} never seen before"
+                   f"{', incl. a new failure message' if new_bad else ''})",
+        }))
+    return rows
+
+
+def template_mix_signals(df: pd.DataFrame, grid: pd.DatetimeIndex, base_n: int) -> list[dict]:
+    counts = df.groupby(["window", S.COL_EVENT_ID], observed=True).size().unstack(fill_value=0)
+    counts = counts.reindex(grid, fill_value=0)
+    if counts.shape[0] < 10 or counts.shape[1] < 3:
+        return []
+    top = counts.sum().sort_values(ascending=False).index[:150]
+    X = np.log1p(counts[top].to_numpy(dtype=float))
+    X = X - X.mean(axis=0)
+    try:
+        _, sv, vt = np.linalg.svd(X, full_matrices=False)
+    except np.linalg.LinAlgError:
+        return []
+    energy = np.cumsum(sv**2) / max((sv**2).sum(), 1e-12)
+    k = int(min(np.searchsorted(energy, 0.9) + 1, max(1, X.shape[1] - 1)))
+    P = vt[:k].T
+    resid = X - X @ P @ P.T
+    spe = pd.Series((resid**2).sum(axis=1), index=grid)
+    z, _ = robust_past_z(spe, base_n, floor=max(1e-6, float(spe.median()) * 0.1))
+    rows = []
+    for ws in grid[z >= 3.0]:
+        r = pd.Series(resid[grid.get_loc(ws)], index=top)
+        drivers = r.abs().sort_values(ascending=False).head(3)
+        evs = [int(e) for e in drivers.index]
+        g = df[(df["window"] == ws) & df[S.COL_EVENT_ID].isin(evs)]
+        rows.append(_row(ws, "template_mix", z[ws], z_strength(z[ws]) * 0.8, "system", ",".join(map(str, evs)), {
+            "spe": round(float(spe[ws]), 3), "driver_events": evs,
+            "line_ids": g[S.COL_LINE_ID].head(MAX_EVIDENCE).tolist(),
+            "why": f"unusual mix of message types (PCA residual z {z[ws]:.1f}), driven by events {evs}",
+        }))
+    return rows
+
+
+def _param_frame(df: pd.DataFrame) -> pd.DataFrame:
+    sub = df[df[S.COL_PARAMS].astype(str) != ""][[S.COL_LINE_ID, S.COL_TEMPLATE_ID, S.COL_PARAMS, "window", S.COL_ENTITY, S.COL_COMPONENT]]
+    if sub.empty:
+        return pd.DataFrame()
+    parts = sub[S.COL_PARAMS].astype(str).str.split("|")
+    long = sub.drop(columns=S.COL_PARAMS).assign(val=parts).explode("val")
+    long["pos"] = long.groupby(level=0).cumcount()
+    long["val"] = pd.to_numeric(long["val"], errors="coerce")
+    return long.dropna(subset=["val"])
+
+
+def _duration_like_positions(templates: dict[int, str]) -> set[tuple[int, int]]:
+    """(template_id, k) where the k-th <NUM> of the template sits next to a duration/size word."""
+    out = set()
+    for tid, tpl in templates.items():
+        toks = tpl.split()
+        k = -1
+        for i, tok in enumerate(toks):
+            for _ in range(tok.count("<NUM>")):  # params hold only masked numbers, in this order
+                k += 1
+                ctx = " ".join(toks[max(0, i - 2): i + 3])
+                if DURATION_WORD_RE.search(ctx):
+                    out.add((tid, k))
+    return out
+
+
+def param_outlier_signals(df: pd.DataFrame, templates: dict[int, str]) -> list[dict]:
+    long = _param_frame(df)
+    if long.empty:
+        return []
+    dur = _duration_like_positions(templates)
+    stats = long.groupby([S.COL_TEMPLATE_ID, "pos"])["val"].agg(["size", "median", "nunique"])
+    stats = stats[(stats["size"] >= PARAM_MIN_LINES) & (stats["nunique"] >= 3)]
+    if stats.empty:
+        return []
+    long = long.join(stats, on=[S.COL_TEMPLATE_ID, "pos"], how="inner")
+    mad = long.groupby([S.COL_TEMPLATE_ID, "pos"])["val"].transform(lambda x: np.median(np.abs(x - np.median(x))))
+    scale = np.maximum(1.4826 * mad, np.maximum(np.abs(long["median"]) * 0.02, 1e-6))
+    long["z"] = (long["val"] - long["median"]) / scale
+    long["dur"] = [(t, p) in dur for t, p in zip(long[S.COL_TEMPLATE_ID], long["pos"])]
+    # durations/sizes are only abnormal when high; other numbers either way
+    long["zs"] = np.where(long["dur"], long["z"], long["z"].abs())
+    hits = long[long["zs"] >= PARAM_Z]
+    # an outlier that is common (> 2% of its template) is a second mode, not an anomaly
+    share = hits.groupby([S.COL_TEMPLATE_ID, "pos"])["val"].transform("size") / hits["size"]
+    hits = hits[share <= 0.02]
+    rows = []
+    for (ws, tid, pos), g in hits.groupby(["window", S.COL_TEMPLATE_ID, "pos"]):
+        zmax = float(g["zs"].max())
+        is_dur = bool(g["dur"].iloc[0])
+        strength = float(z_strength(zmax - 2.0)) * (1.0 if is_dur else 0.6)
+        if is_dur and zmax >= 8.0:
+            strength = max(strength, EXTREME)
+        best = g.sort_values("zs", ascending=False)
+        scope = best[S.COL_ENTITY].iloc[0] or best[S.COL_COMPONENT].iloc[0]
+        tpl = templates.get(int(tid), "")
+        rows.append(_row(ws, "param_outlier", zmax, strength, scope, f"{int(tid)}:{int(pos)}", {
+            "template_id": int(tid), "position": int(pos), "duration_like": is_dur,
+            "values": [round(float(v), 3) for v in best["val"].head(5)],
+            "normal_median": round(float(g["median"].iloc[0]), 3),
+            "entities": [e for e in best[S.COL_ENTITY].head(5).tolist() if e],
+            "line_ids": best[S.COL_LINE_ID].head(MAX_EVIDENCE).tolist(),
+            "why": f"value {float(best['val'].iloc[0]):g} vs normal {float(g['median'].iloc[0]):g} "
+                   f"(robust z {zmax:.1f}) in '{tpl[:70]}'",
+        }))
+    return rows
+
+
+def volume_signals(df: pd.DataFrame, grid: pd.DatetimeIndex, base_n: int) -> list[dict]:
+    n = df.groupby("window").size().reindex(grid, fill_value=0).astype(float)
+    z, med = robust_past_z(np.log1p(n), base_n, floor=0.15)
+    rows = []
+    for ws in grid[z.abs() >= 3.5]:
+        kind = "spike" if z[ws] > 0 else "drop"
+        g = df[df["window"] == ws]
+        rows.append(_row(ws, "volume", z[ws], z_strength(abs(z[ws])) * 0.6, "system", kind, {
+            "lines": int(n[ws]), "normal_lines": round(float(np.expm1(med.get(ws, 0) or 0)), 1),
+            "line_ids": g[S.COL_LINE_ID].head(3).tolist(),
+            "why": f"volume {kind}: {int(n[ws])} lines vs normal {float(np.expm1(med.get(ws, 0) or 0)):.0f} (robust z {z[ws]:.1f})",
+        }))
+    return rows
+
+
+def build_signals(cfg: dict | None = None) -> dict:
+    cfg = cfg or load_config()
+    started = time.time()
+    minutes = window_minutes(cfg)
+    cols = [S.COL_LINE_ID, S.COL_TIMESTAMP, S.COL_COMPONENT, S.COL_LEVEL, S.COL_EVENT_ID, S.COL_TEMPLATE_ID,
+            S.COL_CONTENT, S.COL_PARAMS, S.COL_ENTITY]
+    df = pq.read_table(cfg["paths"]["parsed"], columns=cols).to_pandas()
+    df["window"] = df[S.COL_TIMESTAMP].dt.floor(f"{minutes}min")
+    head = df[S.COL_CONTENT].astype(str).str.slice(0, 400)
+    df["is_bad"] = df[S.COL_LEVEL].isin(S.SEVERE_LEVELS) | (
+        ~df[S.COL_LEVEL].isin(["DEBUG"]) & head.str.contains(FAILURE_RE, na=False)
+    )
+    df = df.drop(columns=S.COL_CONTENT)
+    del head
+
+    feat = pd.read_parquet(cfg["paths"]["features"])
+    grid = pd.DatetimeIndex(feat["window"])
+    base_n = baseline_windows(len(grid), minutes)
+    warmup_end = grid[min(len(grid) - 1, base_n)] if len(grid) else df[S.COL_TIMESTAMP].min()
+
+    with open(cfg["paths"]["templates"], "r", encoding="utf-8") as f:
+        templates = {int(t["template_id"]): t["template"] for t in json.load(f)["templates"]}
+
+    rows: list[dict] = []
+    for name, fn in (
+        ("error_rate", lambda: error_rate_signals(df, grid, base_n)),
+        ("rare_template", lambda: rare_template_signals(df, warmup_end)),
+        ("template_mix", lambda: template_mix_signals(df, grid, base_n)),
+        ("param_outlier", lambda: param_outlier_signals(df, templates)),
+        ("volume", lambda: volume_signals(df, grid, base_n)),
+    ):
+        try:
+            rows.extend(fn())
+        except Exception as exc:  # one broken detector must not stop the others
+            log.warning(f"signal {name} failed: {exc}")
+
+    sig = pd.DataFrame(rows, columns=SIGNAL_COLUMNS)
+    if not sig.empty:
+        sig = sig[sig["window_start"] >= warmup_end] if len(grid) > base_n + 2 else sig
+        sig = sig.sort_values(["window_start", "strength"], ascending=[True, False]).reset_index(drop=True)
+    sig.to_parquet(cfg["paths"]["signals"], index=False)
+
+    summary = {
+        "agent": "signals",
+        "window_minutes": minutes,
+        "baseline_windows": int(base_n),
+        "windows": int(len(grid)),
+        "signals": int(len(sig)),
+        "by_signal": sig["signal"].value_counts().to_dict() if len(sig) else {},
+        "extreme": int((sig["strength"] >= EXTREME).sum()) if len(sig) else 0,
+        "seconds": round(time.time() - started, 1),
+    }
+    log.info(f"Done: {summary}")
+    return summary
+
+
+if __name__ == "__main__":
+    build_signals()

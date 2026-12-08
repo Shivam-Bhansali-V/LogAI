@@ -1,4 +1,4 @@
-"""Agent 2: Anomaly detection (Doctor rolling z-score + IsolationForest + Skeptic verification)."""
+"""Agent 2: Anomaly detection (Doctor label-free signals + Skeptic verification)."""
 
 from __future__ import annotations
 

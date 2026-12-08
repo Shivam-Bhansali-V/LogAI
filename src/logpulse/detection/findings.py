@@ -67,7 +67,7 @@ def run_findings(cfg: dict | None = None) -> dict:
     for x in active[:TOP_N]:
         peak = pd.Timestamp(x["peak_window"])
         row = feat.loc[peak]
-        x["evidence"] = get_evidence(cfg["paths"]["parsed"], peak, minutes)
+        x["evidence"] = x.get("evidence") or get_evidence(cfg["paths"]["parsed"], peak, minutes)
         x["peak_metrics"] = {
             "n_lines": int(row["n_lines"]),
             "n_severe": int(row["n_severe"]),
