@@ -27,7 +27,7 @@ def test_full_5_agent_langgraph_pipeline_and_advisor(monkeypatch):
     cfg = load_config("hdfs_synthetic", use_dataset_cache=True)
     qa = answer_question("Why is error rate high and what should I do?", cfg=cfg)
     assert qa["fallback_used"] is True
-    assert "Risk is" in qa["raw_answer"]
+    assert "What happened:" in qa["raw_answer"] and "How urgent:" in qa["raw_answer"]
     v = qa["verification"]
     assert {"claims", "dropped", "confidence_before", "confidence_after", "verified_answer"} <= set(v)
     assert v["dropped"] == 0, v["claims"]  # the rule-based answer only states what its tools returned

@@ -8,6 +8,14 @@ run = st.session_state["run_path"]
 recs = core.jload(run, "recommendations.json") or {}
 core.page_head("07", "Advisor", core.esc(recs.get("executive_summary", "No recommendations in this run.")))
 
+plain = recs.get("plain_explanation", [])
+if plain:
+    core.h2("In plain words")
+    st.markdown("".join(f'<div class="next"><div class="i">{i:02d}</div><div><div class="t">{core.esc(s["heading"])}</div>'
+                        f'<div class="why">{core.esc(s["text"])}</div></div></div>' for i, s in enumerate(plain, 1)),
+                unsafe_allow_html=True)
+    core.h2("Recommended actions")
+
 for i, r in enumerate(recs.get("recommendations", []), 1):
     color = core.risk_color(r.get("priority", "Low"))
     cites = ", ".join(f"L{x}" for x in r.get("cited_line_ids", []))
