@@ -173,7 +173,8 @@ export interface PredictionResponse {
   model_kind: string;
   horizon_minutes: number;
   window_minutes: number;
-  split: {
+  // older ML forecaster only; the A3 risk-score forecaster has no split/evaluation
+  split?: {
     method: string;
     train_windows: number;
     test_windows: number;
@@ -194,7 +195,8 @@ export interface PredictionResponse {
     shap_impact: number;
     direction: string;
   }>;
-  evaluation: {
+  note?: string;
+  evaluation?: {
     evaluated: boolean;
     reason?: string;
     target_source?: string;
@@ -210,6 +212,7 @@ export interface PredictionResponse {
     warned_before_failure?: boolean;
     lead_time_minutes?: number;
     warning_score?: number;
+    note?: string;
   };
   service_risks: ServiceRisk[];
   recommendations: Recommendation[];

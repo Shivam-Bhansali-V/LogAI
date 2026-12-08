@@ -785,7 +785,7 @@ export default function LogPulseConsole() {
               <div className="space-y-6">
                 <div>
                   <div className="font-mono-tech text-[11px] uppercase tracking-wider text-[#475569]">
-                    AGENT 4 // {prediction.model_kind.toUpperCase()} + SHAP + TIME-TO-FAILURE + BACKTEST
+                    AGENT 4 // {(prediction.model_kind || "risk score").replace(/_/g, " ").toUpperCase()} + DRIVERS + TIME-TO-FAILURE + BACKTEST
                   </div>
                   <h2 className="text-2xl font-bold mt-0.5">Predictive Risk &amp; Preventive Actions</h2>
                 </div>
@@ -800,7 +800,7 @@ export default function LogPulseConsole() {
                       <RiskBadge level={prediction.overall_risk_level} />
                     </div>
                     <div className="mt-2 font-mono-tech text-xs text-[#475569]">
-                      HORIZON: +{prediction.horizon_minutes} MIN ({prediction.split.method.toUpperCase()})
+                      HORIZON: +{prediction.horizon_minutes} MIN ({(prediction.split?.method || "label-free risk score").toUpperCase()})
                     </div>
                   </div>
 
@@ -816,7 +816,7 @@ export default function LogPulseConsole() {
                     <div className="mt-2 font-mono-tech text-xs text-[#475569]">
                       {prediction.time_to_failure.band_low_minutes !== null
                         ? `CONFIDENCE BAND: ${prediction.time_to_failure.band_low_minutes}–${prediction.time_to_failure.band_high_minutes} MIN`
-                        : `TREND: ${prediction.time_to_failure.trend.toUpperCase()}`}
+                        : `TREND: ${(prediction.time_to_failure.trend || "n/a").replace(/_/g, " ").toUpperCase()}`}
                     </div>
                   </div>
 
@@ -827,16 +827,20 @@ export default function LogPulseConsole() {
                     <div className="font-display text-4xl font-bold mt-2 text-[#60A5FA]">
                       {prediction.backtest.warned_before_failure
                         ? `+${prediction.backtest.lead_time_minutes} min lead`
-                        : prediction.evaluation.evaluated
+                        : prediction.evaluation?.evaluated
                           ? `F1 = ${prediction.evaluation.f1}`
-                          : "CALIBRATED"}
+                          : prediction.backtest.has_test_failure
+                            ? "NO EARLY WARNING"
+                            : "NO FAILURE TO TEST"}
                     </div>
                     <div className="mt-2 font-mono-tech text-xs text-[#94A3B8]">
                       {prediction.backtest.warned_before_failure
                         ? `WARNED BEFORE FAILURE AT ${prediction.backtest.failure_window}`
-                        : prediction.evaluation.evaluated
+                        : prediction.evaluation?.evaluated
                           ? `ROC-AUC ${prediction.evaluation.roc_auc} | PREC ${prediction.evaluation.precision} | REC ${prediction.evaluation.recall}`
-                          : prediction.evaluation.reason || "Strict chronological holdout"}
+                          : prediction.backtest.has_test_failure
+                            ? `FAILURE AT ${prediction.backtest.failure_window}; ${prediction.backtest.note || "no warning before it"}`
+                            : prediction.evaluation?.reason || prediction.backtest.note || "Strict chronological holdout"}
                     </div>
                   </div>
                 </div>
@@ -847,7 +851,7 @@ export default function LogPulseConsole() {
                       SHAP FEATURE ATTRIBUTION
                     </div>
                     <div className="space-y-4">
-                      {prediction.shap_top_features.map((s) => {
+                      {(prediction.shap_top_features || []).map((s) => {
                         const mag = Math.min(100, Math.max(8, Math.abs(s.shap_impact) * 140));
                         const pos = s.shap_impact >= 0;
                         return (
@@ -876,7 +880,7 @@ export default function LogPulseConsole() {
                       RECOMMENDED REMEDIATION PLAYBOOKS
                     </div>
                     <div className="space-y-3">
-                      {prediction.recommendations.map((rec) => (
+                      {(prediction.recommendations || []).map((rec) => (
                         <div key={rec.playbook_id} className="border border-[#CBD5E1] bg-[#F8FAFC] p-4 space-y-1.5">
                           <div className="flex items-center justify-between gap-2">
                             <span className="font-bold text-sm">
