@@ -1,41 +1,46 @@
-"""Agent 4: Forecaster (Failure Prediction) — strict time-split XGBoost/LogReg + SHAP + TTF + Backtest."""
+"""Agent 4: Forecaster — precursor templates, a trend band and a High/Medium/Low risk score.
+
+Label-free. The "incidents" it learns from are the Detective's own incidents
+(confirmed/downgraded episodes), never ground truth.
+
+Precursors: for every template, the windows where it occurs outside an incident
+are tested for "an incident starts within HORIZON windows". Against the base
+rate p0 of any such window: lift = hit_rate / p0, a one-sided binomial test
+P(X >= hits | n, p0), Bonferroni-corrected over all templates tested, and the
+lead time from each occurrence to the next incident start.
+
+Risk score per window (0..1, a score, NOT a probability), noisy-OR of
+  anomaly    fused Doctor signal strength in the window
+  precursor  hit rate of significant precursors present in the window
+  trend      rising anomaly over the last TREND_WINDOWS windows
+with a band from the recent spread of the score.
+"""
 
 from __future__ import annotations
 
 import json
 import time
-from pathlib import Path
 from typing import Any, Dict, List
 
 import numpy as np
 import pandas as pd
 import pyarrow.parquet as pq
-from sklearn.calibration import CalibratedClassifierCV
-from sklearn.linear_model import LogisticRegression
-from sklearn.metrics import f1_score, precision_score, recall_score, roc_auc_score
-from sklearn.preprocessing import StandardScaler
+from scipy.stats import binomtest
 
 from logpulse import state as S
 from logpulse.config import load_config
+from logpulse.detection.doctor import fuse_windows
 from logpulse.logger import get_logger
 from logpulse.runmeta import window_minutes
 
 log = get_logger("forecaster")
 
-PRED_FEATURE_COLS = [
-    "n_lines",
-    "n_severe",
-    "severe_rate",
-    "severe_rate_slope",
-    "n_warning",
-    "warning_rate",
-    "n_new_events",
-    "new_template_rate",
-    "n_rare_events",
-    "n_retries_timeouts",
-    "volume_change",
-    "event_entropy",
-]
+ALPHA = 0.05
+MIN_OCCURRENCES = 2
+MIN_INCIDENTS = 3  # below this, precursors are reported but enough_history is false
+TREND_WINDOWS = 6
+W_ANOMALY, W_TREND = 0.8, 0.5
+WEAK_PRECURSOR_WEIGHT = 0.5  # unconfirmed precursors (lift >= 2) count half
 
 
 def _risk_badge(score: float, high_th: float = 0.65, med_th: float = 0.35) -> str:
@@ -46,274 +51,225 @@ def _risk_badge(score: float, high_th: float = 0.65, med_th: float = 0.35) -> st
     return "Low"
 
 
-def _build_sliding_features(feat: pd.DataFrame, horizon: int) -> pd.DataFrame:
-    df = feat.copy()
-    df["severe_rate_slope"] = (df["severe_rate"] - df["severe_rate"].shift(2).fillna(df["severe_rate"])).fillna(0.0)
-    # Define target WITHOUT leakage: failure occurs in future windows [t+1, t+horizon]
-    if True:  # label-free: target is a future severe regime (labels never reach the live pipeline)
-        sev_thresh = max(0.10, float(df["severe_rate"].quantile(0.90)))
-        base_fail = ((df["severe_rate"] >= sev_thresh) & (df["n_severe"] >= 1)).astype(int)
-        target_source = "unsupervised_severe_spike"
+def find_precursors(
+    occ: pd.DataFrame, grid: pd.DatetimeIndex, starts: List[pd.Timestamp], in_incident: np.ndarray, horizon: int, minutes: int
+) -> List[Dict[str, Any]]:
+    """occ: one row per (window, event_id) with first_ts. Returns tested templates, best first."""
+    n = len(grid)
+    start_pos = sorted({int(grid.searchsorted(s, side="left")) for s in starts})
+    soon = np.zeros(n, dtype=bool)  # an incident starts within (w, w + horizon]
+    for p in start_pos:
+        soon[max(0, p - horizon) : p] = True
+    eligible = ~in_incident
+    p0 = float(soon[eligible].mean()) if eligible.any() else 0.0
+    if p0 <= 0 or p0 >= 1:
+        return []
 
-    # Future max over next `horizon` windows
-    future_fail = pd.Series(0, index=df.index, dtype=int)
-    for k in range(1, horizon + 1):
-        future_fail = np.maximum(future_fail, base_fail.shift(-k).fillna(0).astype(int))
-    df["target_fail_soon"] = future_fail
-    df["base_fail"] = base_fail
-    df.attrs["target_source"] = target_source
-    return df
+    occ = occ.assign(pos=grid.searchsorted(occ["window"].to_numpy()))
+    occ = occ[eligible[occ["pos"].to_numpy()]]
+    counts = occ.groupby(S.COL_EVENT_ID)["pos"].size()
+    tested = counts[counts >= MIN_OCCURRENCES].index
+    starts_arr = np.array(sorted(starts), dtype="datetime64[ns]")
+    rows = []
+    for eid in tested:
+        g = occ[occ[S.COL_EVENT_ID] == eid]
+        hit = soon[g["pos"].to_numpy()]
+        k, m = int(hit.sum()), int(len(g))
+        if k == 0:
+            continue
+        lift = (k / m) / p0
+        p = float(binomtest(k, m, p0, alternative="greater").pvalue)
+        ts = g.loc[hit, "first_ts"].to_numpy(dtype="datetime64[ns]")
+        nxt = starts_arr[np.minimum(np.searchsorted(starts_arr, ts, side="right"), len(starts_arr) - 1)]
+        leads = (nxt - ts) / np.timedelta64(1, "m")
+        leads = leads[leads > 0]
+        rows.append({
+            "event_id": int(eid), "lift": round(float(lift), 3), "support": k, "occurrences": m,
+            "hit_rate": round(k / m, 3), "p_value": p,
+            "median_lead_minutes": round(float(np.median(leads)), 1) if len(leads) else float(minutes),
+            "lead_range_minutes": [round(float(leads.min()), 1), round(float(leads.max()), 1)] if len(leads) else [0.0, float(minutes * horizon)],
+        })
+    n_tests = max(1, len(tested))
+    for r in rows:
+        r["p_value"] = round(min(1.0, r["p_value"] * n_tests), 6)  # Bonferroni
+        r["significant"] = bool(r["p_value"] < ALPHA and r["lift"] > 1.0)
+    rows.sort(key=lambda r: (not r["significant"], r["p_value"], -r["lift"]))
+    return rows
 
 
-def _estimate_ttf(scores: np.ndarray, minutes_per_win: int, threshold: float = 0.75) -> Dict[str, Any]:
-    """Simple, honest linear trend extrapolation of recent risk score with uncertainty band."""
-    tail = scores[-min(8, len(scores)) :]
-    current = float(tail[-1]) if len(tail) else 0.0
+def _trend_band(risk: np.ndarray, minutes: int, high_th: float) -> Dict[str, Any]:
+    tail = risk[-min(TREND_WINDOWS, len(risk)):]
     if len(tail) < 3:
         return {"estimated_minutes": None, "band_low_minutes": None, "band_high_minutes": None, "trend": "insufficient_data"}
-
     x = np.arange(len(tail), dtype=float)
     slope, intercept = np.polyfit(x, tail, 1)
-    residuals = tail - (slope * x + intercept)
-    std_err = float(np.std(residuals))
-
-    if current >= threshold:
-        return {"estimated_minutes": 0.0, "band_low_minutes": 0.0, "band_high_minutes": float(minutes_per_win), "trend": "critical"}
-    if slope <= 0.005:
-        return {"estimated_minutes": None, "band_low_minutes": None, "band_high_minutes": None, "trend": "stable_or_falling"}
-
-    steps_to_thresh = max(0.5, (threshold - current) / slope)
-    est_min = round(float(steps_to_thresh * minutes_per_win), 1)
-    # Honest uncertainty band using residual spread
-    slope_hi = slope + max(0.002, std_err * 0.5)
-    slope_lo = max(0.002, slope - max(0.001, std_err * 0.5))
-    low_min = round(float(max(0.5, (threshold - current) / slope_hi) * minutes_per_win), 1)
-    high_min = round(float(min(240.0, ((threshold - current) / slope_lo) * minutes_per_win)), 1)
-    return {
-        "estimated_minutes": est_min,
-        "band_low_minutes": min(low_min, est_min),
-        "band_high_minutes": max(high_min, est_min),
-        "trend": "rising",
-        "slope_per_window": round(float(slope), 4),
-    }
-
-
-def _compute_shap_top(model, model_kind: str, X_eval: np.ndarray, feature_names: List[str]) -> List[Dict[str, Any]]:
-    try:
-        import shap
-
-        if model_kind == "xgboost":
-            explainer = shap.TreeExplainer(model)
-            sv = explainer.shap_values(X_eval)
-            vals = np.asarray(sv)[-1] if len(np.asarray(sv).shape) == 2 else np.asarray(sv)[0]
-        else:
-            vals = model.coef_[0] * X_eval[-1]
-    except Exception:
-        if hasattr(model, "feature_importances_"):
-            vals = model.feature_importances_ * np.sign(X_eval[-1] + 1e-6)
-        elif hasattr(model, "coef_"):
-            vals = model.coef_[0] * X_eval[-1]
-        else:
-            vals = np.zeros(len(feature_names))
-
-    items = []
-    for name, sval, raw_v in zip(feature_names, vals, X_eval[-1]):
-        items.append({
-            "feature": name,
-            "value": round(float(raw_v), 4),
-            "shap_impact": round(float(sval), 4),
-            "direction": "increases_risk" if sval >= 0 else "decreases_risk",
-        })
-    items.sort(key=lambda d: -abs(d["shap_impact"]))
-    return items[:6]
+    spread = float(np.std(tail - (slope * x + intercept)))
+    current = float(tail[-1])
+    if current >= high_th:
+        return {"estimated_minutes": 0.0, "band_low_minutes": 0.0, "band_high_minutes": float(minutes), "trend": "critical"}
+    if slope <= 0.01:
+        return {"estimated_minutes": None, "band_low_minutes": None, "band_high_minutes": None, "trend": "stable_or_falling",
+                "slope_per_window": round(float(slope), 4)}
+    est = (high_th - current) / slope * minutes
+    fast = (high_th - current) / (slope + spread + 1e-6) * minutes
+    slow = (high_th - current) / max(slope - spread, slope * 0.25) * minutes
+    return {"estimated_minutes": round(est, 1), "band_low_minutes": round(min(fast, est), 1),
+            "band_high_minutes": round(max(slow, est), 1), "trend": "rising", "slope_per_window": round(float(slope), 4)}
 
 
 def run_forecaster(cfg: dict | None = None) -> dict:
     cfg = cfg or load_config()
     pcfg = cfg.get("prediction", {})
     start = time.time()
-
-    feat = pd.read_parquet(cfg["paths"]["features"]).set_index("window").sort_index()
     minutes = window_minutes(cfg)
     horizon = int(pcfg.get("horizon_windows", 3))
-    train_ratio = float(pcfg.get("train_ratio", 0.65))
     high_th = float(pcfg.get("high_risk_threshold", 0.65))
     med_th = float(pcfg.get("medium_risk_threshold", 0.35))
 
-    df = _build_sliding_features(feat, horizon=horizon)
-    target_source = df.attrs.get("target_source", "ground_truth_alerts")
+    feat = pd.read_parquet(cfg["paths"]["features"]).set_index("window").sort_index()
+    grid = pd.DatetimeIndex(feat.index)
+    n = len(grid)
+    with open(cfg["paths"]["templates"], "r", encoding="utf-8") as f:
+        names = {e["event_id"]: e["representative"] for e in json.load(f).get("events", [])}
+    try:
+        with open(cfg["paths"]["correlation"], "r", encoding="utf-8") as f:
+            incidents = json.load(f).get("incidents", [])
+    except FileNotFoundError:
+        incidents = []
 
-    use_cols = [c for c in PRED_FEATURE_COLS if c in df.columns]
-    X_all = df[use_cols].fillna(0.0).to_numpy(dtype=float)
-    y_all = df["target_fail_soon"].to_numpy(dtype=int)
+    starts = [pd.Timestamp(i["start"]) for i in incidents]
+    in_incident = np.zeros(n, dtype=bool)
+    for i in incidents:
+        in_incident |= (grid >= pd.Timestamp(i["start"])) & (grid < pd.Timestamp(i["end"]))
 
-    # Strict chronological split (NO shuffle, NO leakage), safe even for tiny logs (< 6 windows)
-    if len(df) <= 2:
-        split_idx = len(df)
-        X_train, y_train = X_all, y_all
-        X_test, y_test = X_all[:0], y_all[:0]
-    else:
-        split_idx = max(1, min(len(df) - 1, int(len(df) * train_ratio)))
-        X_train, y_train = X_all[:split_idx], y_all[:split_idx]
-        X_test, y_test = X_all[split_idx:], y_all[split_idx:]
+    df = pq.read_table(cfg["paths"]["parsed"], columns=[S.COL_LINE_ID, S.COL_TIMESTAMP, S.COL_EVENT_ID]).to_pandas()
+    df["window"] = df[S.COL_TIMESTAMP].dt.floor(f"{minutes}min")
+    occ = df.groupby(["window", S.COL_EVENT_ID], as_index=False).agg(first_ts=(S.COL_TIMESTAMP, "min"), line_id=(S.COL_LINE_ID, "min"))
+    del df
 
-    model_kind = "heuristic_momentum"
-    eval_metrics: Dict[str, Any] = {"evaluated": False, "reason": "insufficient positive labels in train split"}
-    shap_top: List[Dict[str, Any]] = []
+    tested = find_precursors(occ, grid, starts, in_incident, horizon, minutes) if starts else []
+    enough = len(starts) >= MIN_INCIDENTS
+    for r in tested:
+        r["template"] = names.get(r["event_id"], "")
+    precursors = [r for r in tested if r["significant"] or (r["lift"] >= 2.0 and r["support"] >= 2)][:25]
 
-    if len(np.unique(y_train)) >= 2 and int(y_train.sum()) >= 3:
-        scaler = StandardScaler()
-        X_train_s = scaler.fit_transform(X_train)
-        X_test_s = scaler.transform(X_test)
-        X_all_s = scaler.transform(X_all)
+    # ---- risk score per window
+    sig = pd.read_parquet(cfg["paths"]["signals"]) if cfg["paths"]["signals"].exists() else pd.DataFrame()
+    anomaly = fuse_windows(sig)["fused"].reindex(grid, fill_value=0.0).to_numpy() if not sig.empty else np.zeros(n)
 
-        try:
-            from xgboost import XGBClassifier
+    weight = {r["event_id"]: r["hit_rate"] * (1.0 if r["significant"] else WEAK_PRECURSOR_WEIGHT) for r in precursors}
+    prec = np.zeros(n)
+    prec_line: Dict[int, List[int]] = {}
+    if weight:
+        hits = occ[occ[S.COL_EVENT_ID].isin(weight.keys())].assign(pos=lambda d: grid.searchsorted(d["window"].to_numpy()))
+        for pos, g in hits.groupby("pos"):
+            w = np.array([weight[e] for e in g[S.COL_EVENT_ID]])
+            prec[int(pos)] = 1.0 - float(np.prod(1.0 - np.clip(w, 0, 0.95)))
+            prec_line[int(pos)] = [int(x) for x in g["line_id"]]
 
-            pos = int(y_train.sum())
-            neg = int(len(y_train) - pos)
-            base_clf = XGBClassifier(
-                n_estimators=80,
-                max_depth=3,
-                learning_rate=0.08,
-                scale_pos_weight=max(1.0, neg / max(1, pos)),
-                eval_metric="logloss",
-                random_state=int(pcfg.get("random_seed", 42)),
-            )
-            base_clf.fit(X_train, y_train)
-            model_kind = "xgboost"
-
-            if pos >= 5 and len(X_train) >= 15:
-                cal = CalibratedClassifierCV(base_clf, cv=3, method="sigmoid")
-                cal.fit(X_train, y_train)
-                probs = cal.predict_proba(X_all)[:, 1]
-            else:
-                probs = base_clf.predict_proba(X_all)[:, 1]
-            shap_top = _compute_shap_top(base_clf, "xgboost", X_all, use_cols)
-        except Exception:
-            clf = LogisticRegression(class_weight="balanced", max_iter=500, random_state=42)
-            clf.fit(X_train_s, y_train)
-            model_kind = "logistic_regression"
-            probs = clf.predict_proba(X_all_s)[:, 1]
-            shap_top = _compute_shap_top(clf, "logreg", X_all_s, use_cols)
-    else:
-        # Honest calibrated momentum fallback when dataset has too few labeled positives in train slice
-        sig = (
-            0.40 * df["severe_rate"].clip(0, 1)
-            + 0.25 * (df["n_retries_timeouts"] / max(1.0, df["n_retries_timeouts"].max()))
-            + 0.20 * (df["new_template_rate"].clip(0, 1))
-            + 0.15 * (df["severe_rate_slope"].clip(0, 1))
-        )
-        probs = np.clip(sig.to_numpy(dtype=float), 0.02, 0.95)
-        shap_top = [
-            {"feature": "severe_rate", "value": round(float(df["severe_rate"].iloc[-1]), 4), "shap_impact": round(float(df["severe_rate"].iloc[-1] * 0.4), 4), "direction": "increases_risk"},
-            {"feature": "n_retries_timeouts", "value": round(float(df["n_retries_timeouts"].iloc[-1]), 4), "shap_impact": round(float(df["n_retries_timeouts"].iloc[-1] * 0.02), 4), "direction": "increases_risk"},
-            {"feature": "new_template_rate", "value": round(float(df["new_template_rate"].iloc[-1]), 4), "shap_impact": round(float(df["new_template_rate"].iloc[-1] * 0.2), 4), "direction": "increases_risk"},
-        ]
-
-    probs = np.nan_to_num(np.asarray(probs, dtype=float), nan=0.05, posinf=0.95, neginf=0.02)
-    test_probs = probs[split_idx:]
-    if len(X_test) >= 2 and len(np.unique(y_test)) >= 2:
-        preds = (test_probs >= med_th).astype(int)
-        eval_metrics = {
-            "evaluated": True,
-            "target_source": target_source,
-            "train_windows": int(split_idx),
-            "test_windows": int(len(X_test)),
-            "precision": round(float(precision_score(y_test, preds, zero_division=0)), 3),
-            "recall": round(float(recall_score(y_test, preds, zero_division=0)), 3),
-            "f1": round(float(f1_score(y_test, preds, zero_division=0)), 3),
-            "roc_auc": round(float(roc_auc_score(y_test, test_probs)), 3),
-        }
-
-    # Backtest: check earliest warning before the first failure in the test set (or full log)
-    test_fail_idx = np.where(df["base_fail"].to_numpy()[split_idx:] == 1)[0]
-    backtest: Dict[str, Any] = {"has_test_failure": False}
-    if len(test_fail_idx) > 0:
-        first_fail_pos = split_idx + int(test_fail_idx[0])
-        fail_ts = df.index[first_fail_pos]
-        lookback_start = max(split_idx, first_fail_pos - max(6, horizon * 2))
-        early_slice = probs[lookback_start:first_fail_pos]
-        warn_offsets = np.where(early_slice >= med_th)[0]
-        if len(warn_offsets) > 0:
-            warn_pos = lookback_start + int(warn_offsets[0])
-            lead_min = round((fail_ts - df.index[warn_pos]).total_seconds() / 60.0, 1)
-            backtest = {
-                "has_test_failure": True,
-                "failure_window": str(fail_ts),
-                "first_warning_window": str(df.index[warn_pos]),
-                "warned_before_failure": True,
-                "lead_time_minutes": lead_min,
-                "warning_score": round(float(probs[warn_pos]), 3),
-            }
-        else:
-            backtest = {
-                "has_test_failure": True,
-                "failure_window": str(fail_ts),
-                "warned_before_failure": False,
-                "lead_time_minutes": 0.0,
-            }
-
-    # Overall & per-service risk scores
-    recent_peak = float(np.max(probs[-min(5, len(probs)) :]))
-    overall_score = round(recent_peak, 4)
-    overall_badge = _risk_badge(overall_score, high_th, med_th)
-    ttf = _estimate_ttf(probs, minutes_per_win=minutes)
-
-    # Per-service health & risk derived from recent window logs + correlation
-    parsed_cols = [S.COL_TIMESTAMP, S.COL_COMPONENT, S.COL_LEVEL, S.COL_CONTENT]
-    raw_df = pq.read_table(cfg["paths"]["parsed"], columns=parsed_cols).to_pandas()
-    raw_df["is_severe"] = raw_df[S.COL_LEVEL].isin(S.SEVERE_LEVELS)
-    service_risks: List[Dict[str, Any]] = []
-    for comp, grp in raw_df.groupby(S.COL_COMPONENT):
-        sev_rate = float(grp["is_severe"].mean())
-        warn_rate = float((grp[S.COL_LEVEL] == "WARNING").mean())
-        vol_factor = min(1.0, len(grp) / max(10.0, len(raw_df) * 0.25))
-        s_score = round(min(0.99, max(0.03, 0.65 * min(1.0, sev_rate * 2.5) + 0.20 * min(1.0, warn_rate * 2.0) + 0.15 * overall_score * vol_factor)), 3)
-        service_risks.append({
-            "service": str(comp),
-            "risk_score": s_score,
-            "risk_level": _risk_badge(s_score, high_th, med_th),
-            "line_count": int(len(grp)),
-            "severe_count": int(grp["is_severe"].sum()),
-            "error_rate": round(sev_rate, 4),
-        })
-    service_risks.sort(key=lambda x: -x["risk_score"])
-
+    smooth = pd.Series(anomaly).ewm(span=3).mean().to_numpy()
+    rising = np.clip(pd.Series(smooth).diff(TREND_WINDOWS // 2).fillna(0).to_numpy() * 2, 0, 1)
+    risk = 1.0 - (1.0 - W_ANOMALY * anomaly) * (1.0 - prec) * (1.0 - W_TREND * rising)
+    spread = pd.Series(risk).rolling(TREND_WINDOWS, min_periods=2).std().fillna(0).to_numpy()
     risk_series = [
-        {"window": str(ts), "risk_score": round(float(p), 4)}
-        for ts, p in zip(df.index, probs)
+        {"window": str(ts), "risk_score": round(float(r), 4), "band_low": round(float(max(0, r - 1.5 * s)), 4),
+         "band_high": round(float(min(1, r + 1.5 * s)), 4), "anomaly": round(float(a), 4), "precursor": round(float(p), 4)}
+        for ts, r, s, a, p in zip(grid, risk, spread, anomaly, prec)
     ]
 
+    recent = slice(max(0, n - 3), n)
+    last = max(range(recent.start, n), key=lambda i: risk[i]) if n else 0
+    overall = round(float(risk[recent].max()), 4) if n else 0.0
+    level = _risk_badge(overall, high_th, med_th)
+
+    present = [r for r in precursors if r["event_id"] in {e for i in range(recent.start, n) for e in occ.loc[(occ["window"] == grid[i]), S.COL_EVENT_ID]}]
+    if present and present[0]["significant"]:
+        lo = min(r["lead_range_minutes"][0] for r in present if r["significant"])
+        hi = max(r["lead_range_minutes"][1] for r in present if r["significant"])
+        ttf = {"estimated_minutes": present[0]["median_lead_minutes"], "band_low_minutes": lo, "band_high_minutes": hi,
+               "trend": "precursor", "basis": f"precursor E{present[0]['event_id']} seen in the last windows"}
+    else:
+        ttf = _trend_band(risk, minutes, high_th)
+
+    drivers = [
+        {"feature": "anomaly_signal", "value": round(float(anomaly[last]), 4), "impact": round(float(W_ANOMALY * anomaly[last]), 4),
+         "why": "fused strength of the Doctor's label-free signals in the latest windows"},
+        {"feature": "precursor_templates", "value": round(float(prec[last]), 4), "impact": round(float(prec[last]), 4),
+         "why": (f"{len(present)} precursor template(s) present: " + ", ".join(f"E{r['event_id']} (lift {r['lift']:.1f})" for r in present[:3]))
+         if present else "no precursor template in the latest windows", "line_ids": prec_line.get(last, [])[:5]},
+        {"feature": "rising_trend", "value": round(float(rising[last]), 4), "impact": round(float(W_TREND * rising[last]), 4),
+         "why": f"anomaly score trend over the last {TREND_WINDOWS} windows"},
+    ]
+    drivers.sort(key=lambda d: -d["impact"])
+    for d in drivers:  # field names the Next.js console reads
+        d["shap_impact"] = d["impact"]
+        d["direction"] = "increases_risk"
+
+    # self-check on the last detected incident: did the score warn before it started?
+    backtest: Dict[str, Any] = {"has_test_failure": False, "note": "checked against the Detective's own incidents, not labels"}
+    if starts:
+        p = int(grid.searchsorted(max(starts)))
+        lo = max(0, p - horizon)
+        warn = [i for i in range(lo, p) if risk[i] >= med_th]
+        backtest.update({"has_test_failure": True, "failure_window": str(grid[min(p, n - 1)]),
+                         "warned_before_failure": bool(warn),
+                         "first_warning_window": str(grid[warn[0]]) if warn else None,
+                         "lead_time_minutes": float((p - warn[0]) * minutes) if warn else 0.0})
+
+    # ---- per-service risk (recent windows weigh more)
+    pcols = [S.COL_TIMESTAMP, S.COL_COMPONENT, S.COL_LEVEL]
+    raw = pq.read_table(cfg["paths"]["parsed"], columns=pcols).to_pandas()
+    raw["is_severe"] = raw[S.COL_LEVEL].isin(S.SEVERE_LEVELS)
+    service_risks: List[Dict[str, Any]] = []
+    total = max(1, len(raw))
+    for comp, grp in raw.groupby(S.COL_COMPONENT):
+        sev_rate = float(grp["is_severe"].mean())
+        vol = min(1.0, len(grp) / max(10.0, total * 0.25))
+        s_score = round(min(0.99, 0.7 * min(1.0, sev_rate * 2.5) + 0.3 * overall * vol), 3)
+        service_risks.append({"service": str(comp), "risk_score": s_score, "risk_level": _risk_badge(s_score, high_th, med_th),
+                              "line_count": int(len(grp)), "severe_count": int(grp["is_severe"].sum()), "error_rate": round(sev_rate, 4)})
+    del raw
+    service_risks.sort(key=lambda x: -x["risk_score"])
+
+    precursors_doc = {
+        "incidents_used": len(starts),
+        "enough_history": enough,
+        "horizon_windows": horizon,
+        "horizon_minutes": horizon * minutes,
+        "templates_tested": len(tested),
+        "precursors": precursors,
+        "note": ("Precursors are templates that occur more often than chance in the "
+                 f"{horizon * minutes} min before an incident detected in this same log; p-values are "
+                 "Bonferroni-corrected." + ("" if enough else f" Only {len(starts)} incident(s): treat as indicative, not proven.")),
+    }
     prediction_payload = {
-        "model_kind": model_kind,
+        "model_kind": "risk_score",
+        "overall_risk_score": overall,
+        "overall_risk_level": level,
         "horizon_windows": horizon,
         "window_minutes": minutes,
         "horizon_minutes": horizon * minutes,
-        "split": {
-            "method": "strict_chronological",
-            "train_windows": int(split_idx),
-            "test_windows": int(len(X_test)),
-            "train_end": str(df.index[split_idx - 1]),
-        },
-        "overall_risk_score": overall_score,
-        "overall_risk_level": overall_badge,
         "time_to_failure": ttf,
-        "shap_top_features": shap_top,
-        "evaluation": eval_metrics,
+        "drivers": drivers,
+        "shap_top_features": drivers,
+        "risk_series": risk_series,
         "backtest": backtest,
         "service_risks": service_risks[:15],
-        "risk_series": risk_series,
+        "note": "Risk score combines current anomaly strength, learned precursor templates and trend. It is a score, not a probability.",
     }
-
+    with open(cfg["paths"]["precursors"], "w", encoding="utf-8") as f:
+        json.dump(precursors_doc, f, indent=2)
     with open(cfg["paths"]["prediction"], "w", encoding="utf-8") as f:
         json.dump(prediction_payload, f, indent=2)
 
     summary = {
         "agent": "forecaster",
-        "model_kind": model_kind,
-        "overall_risk_level": overall_badge,
-        "overall_risk_score": overall_score,
+        "model_kind": "risk_score",
+        "overall_risk_level": level,
+        "overall_risk_score": overall,
+        "precursors": len(precursors),
+        "significant_precursors": sum(r["significant"] for r in precursors),
+        "incidents_used": len(starts),
         "services_scored": len(service_risks),
         "seconds": round(time.time() - start, 1),
     }
