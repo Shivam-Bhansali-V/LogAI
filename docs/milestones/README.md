@@ -1,5 +1,7 @@
 # LogAI milestones
 
+![LogAI high-level design](../architecture.png)
+
 The brief asks for five capabilities (understand, detect, correlate, predict, recommend) plus mandatory
 deliverables, over two days. We report them as four milestones:
 
