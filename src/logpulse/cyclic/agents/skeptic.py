@@ -23,7 +23,7 @@ from logpulse.cyclic import llm
 from logpulse.cyclic.agents.common import bad_rate_profile, periodic_patterns, scope_mask
 from logpulse.cyclic.agents.forecaster import detect_disputes
 from logpulse.cyclic.casefile import (
-    ANOMALY, CHALLENGED, FORECAST, HYPOTHESIS, REJECTED, REJECTED_FINAL, REQ_INVESTIGATE, SUPERSEDED, VERIFIED, CaseFile,
+    ANOMALY, CHALLENGED, FORECAST, HYPOTHESIS, REJECTED, REJECTED_FINAL, REOPENED, REQ_INVESTIGATE, SUPERSEDED, VERIFIED, CaseFile,
     Check, Claim,
 )
 from logpulse.cyclic.context import RunContext
@@ -66,8 +66,14 @@ def _check_anomaly(case: CaseFile, ctx: RunContext, c: Claim) -> tuple[str, List
     persistent = n_win >= req_persist
     checks.append(Check(name="persistence", ok=persistent, detail=f"{n_win} window(s), needs {req_persist}"))
     kinds = sorted({s["signal"] for s in c.data.get("signals", [])})
-    agree = len(kinds) >= 2
-    checks.append(Check(name="agreement", ok=agree, detail=f"{len(kinds)} signal(s) {kinds}, needs 2"))
+    mix_ev, rare_ev = _episode_events(ctx, start, end)
+    # a message-mix shift driven by the very rare line the rare-template detector already counted
+    # is one piece of evidence seen twice, not two detectors agreeing
+    echo = "template_mix" in kinds and "rare_template" in kinds and bool(mix_ev & rare_ev)
+    n_indep = len(kinds) - int(echo)
+    agree = n_indep >= 2
+    checks.append(Check(name="agreement", ok=agree, detail=f"{n_indep} independent signal(s) {kinds}, needs 2"
+                        + (" (message mix only echoes the rare line)" if echo else "")))
     score = float(c.data.get("score", c.confidence))
     comparable = fused_all[hours == peak.hour] if (hours == peak.hour).sum() >= 4 else fused_all
     pct = float((comparable < score).mean()) if len(comparable) else 0.0
@@ -81,6 +87,12 @@ def _check_anomaly(case: CaseFile, ctx: RunContext, c: Claim) -> tuple[str, List
     checks.append(Check(name="noise", ok=not noisy, detail=f"top template share {top_share:.0%}"))
     periodic, period_txt = _periodic(ctx, c)
     checks.append(Check(name="periodicity", ok=not periodic, detail=period_txt))
+    routine_mix = False
+    if kinds and set(kinds) <= _MIX_ONLY and ":" not in str(c.scope):
+        routine_mix, mix_txt, routine_ev = _routine_drivers(ctx, start, mix_ev | rare_ev)
+        checks.append(Check(name="routine_drivers", ok=not routine_mix, detail=mix_txt))
+        if routine_mix:
+            c.data["routine_events"] = sorted(routine_ev)
     others = [s for s in c.data.get("signals", []) if not (s["signal"] == _SIG_OF_TYPE.get(c.data.get("type"), "") and periodic)]
     routine_only = periodic and not any(s["strength"] >= 0.5 for s in others) and not c.data.get("other_rows")
     strongest = max((s["strength"] for s in c.data.get("signals", [])), default=0.0)
@@ -108,7 +120,9 @@ def _check_anomaly(case: CaseFile, ctx: RunContext, c: Claim) -> tuple[str, List
     checks.append(Check(name="contradiction", ok=ok_contra, detail="; ".join(contra) or "consistent evidence"))
 
     passes = int(persistent) + int(agree) + int(beyond)
-    if not ok_contra:
+    if routine_mix:
+        verdict = REJECTED  # nothing but routine traffic moved: re-citing evidence cannot change that
+    elif not ok_contra:
         verdict = CHALLENGED
     elif noisy or routine_only:
         verdict = REJECTED
@@ -126,6 +140,60 @@ def _check_anomaly(case: CaseFile, ctx: RunContext, c: Claim) -> tuple[str, List
     else:
         verdict = REJECTED
     return verdict, checks
+
+
+_MIX_ONLY = {"template_mix", "rare_template"}
+STEADY_PRESENCE = 0.9  # an event logged in >= 90 % of windows is background traffic
+
+
+def _episode_events(ctx: RunContext, start: pd.Timestamp, end: pd.Timestamp) -> tuple[set, set]:
+    """(events driving a message-mix signal, events of a rare-template signal) inside the episode."""
+    sig = ctx.signals
+    mix, rare = set(), set()
+    if sig.empty:
+        return mix, rare
+    ws = pd.to_datetime(sig["window_start"])
+    for name, detail in zip(sig.loc[(ws >= start) & (ws < end), "signal"], sig.loc[(ws >= start) & (ws < end), "detail"]):
+        d = json.loads(detail)
+        if name == "template_mix":
+            mix |= {int(e) for e in d.get("driver_events", [])}
+        elif name == "rare_template":
+            rare |= {int(e) for e in d.get("events", {})}
+    return mix, rare
+
+
+def _routine_drivers(ctx: RunContext, start: pd.Timestamp, events: set) -> tuple[bool, str, set]:
+    """Is every message type behind a system-wide mix/rare claim routine?
+
+    Routine = steady background (logged in most windows: its count wobbles with load), or a
+    recurring isolated line (seen before this episode, never more than 2 per window, never ERROR
+    or worse): a once-per-cycle warning that keeps its rate is background, a burst or a first-ever
+    occurrence is news.
+    """
+    if not events:
+        return False, "no driver events to judge", set()
+    df = ctx.parsed
+    win = df[S.COL_TIMESTAMP].dt.floor(f"{ctx.minutes}min")
+    n_win = max(1, int(win.nunique()))
+    why = []
+    for e in sorted(events):
+        m = df[S.COL_EVENT_ID] == e
+        if not m.any():
+            return False, f"event {e} is not in the visible log", set()
+        pres = win[m].nunique() / n_win
+        if pres >= STEADY_PRESENCE:
+            why.append(f"event {e} is steady background ({pres:.0%} of windows)")
+            continue
+        occ = df[m]
+        earlier = int((occ[S.COL_TIMESTAMP] < start).sum())
+        burst = int(win[m].value_counts().max())
+        severe = bool(occ[S.COL_LEVEL].isin(S.SEVERE_LEVELS).any())
+        if earlier and burst <= 2 and not severe:
+            why.append(f"event {e} is a recurring isolated {occ[S.COL_LEVEL].iloc[0]} line ({earlier}x before this episode, "
+                       f"never more than {burst} per window)")
+            continue
+        return False, (f"event {e} is news: " + ("first occurrence" if not earlier else "burst" if burst > 2 else "ERROR-level")), set()
+    return True, "only routine traffic moved: " + "; ".join(why), set(events)
 
 
 _SIG_OF_TYPE = {"error_spike": "error_rate", "rare_template_burst": "rare_template", "param_outlier": "param_outlier",
@@ -263,6 +331,20 @@ def run(case: CaseFile, focus: Dict) -> str:
         case.set_status(c.id, verdict, AGENT, "; ".join(failed) or "all checks pass")
         summary[verdict] += 1
 
+    # A schedule is only visible once it has repeated: an anomaly verified while its pattern had
+    # been seen twice may turn out to be the 3rd tick of a routine job. Re-examine it (once).
+    reopened = 0
+    for c in case.by_kind(ANOMALY, {VERIFIED}):
+        if c.data.get("periodic_recheck"):
+            continue
+        periodic, txt = _periodic(ctx, c)
+        if periodic:
+            c.data["periodic_recheck"] = True
+            c.challenges = [f"periodicity: {txt}"]
+            case.guard(AGENT, "retro_periodicity", False, f"{c.id} was verified before its schedule was visible: {txt}", c.id)
+            case.set_status(c.id, REOPENED, AGENT, f"re-examined: {txt}")
+            reopened += 1
+
     # verified anomalies that no live hypothesis explains yet -> ask the Investigator
     verified_anoms = {c.id for c in case.by_kind(ANOMALY, {VERIFIED})}
     live_h = [h for h in case.by_kind(HYPOTHESIS) if h.status not in (REJECTED_FINAL, SUPERSEDED)]
@@ -275,4 +357,4 @@ def run(case: CaseFile, focus: Dict) -> str:
         case.post(REQ_INVESTIGATE, AGENT, "investigator", reason=f"{len(uncovered)} unexplained verified anomalies")
     n_disp = detect_disputes(case, ctx)
     return f"checked {len(focus['ids'])} claim(s): {summary[VERIFIED]} verified, {summary[CHALLENGED]} challenged, " \
-           f"{summary[REJECTED]} rejected" + (f"; {n_disp} dispute(s) opened" if n_disp else "")
+           f"{summary[REJECTED]} rejected" + (f"; {n_disp} dispute(s) opened" if n_disp else "")            + (f"; {reopened} verified claim(s) reopened as routine schedule" if reopened else "")

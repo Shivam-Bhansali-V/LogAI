@@ -142,6 +142,14 @@ def rare_template_signals(df: pd.DataFrame, warmup_end: pd.Timestamp) -> list[di
     return rows
 
 
+def _whole_windows(df: pd.DataFrame, grid: pd.DatetimeIndex) -> np.ndarray:
+    """False for the log's first and last windows when they are only partly observed: a volume
+    drop or an odd message mix there is the file starting or ending, not the system changing."""
+    step = grid[1] - grid[0] if len(grid) > 1 else pd.Timedelta(minutes=1)
+    first, last = df[S.COL_TIMESTAMP].min(), df[S.COL_TIMESTAMP].max()
+    return np.asarray((grid >= first) & (grid + step <= last))
+
+
 def template_mix_signals(df: pd.DataFrame, grid: pd.DatetimeIndex, base_n: int) -> list[dict]:
     counts = df.groupby(["window", S.COL_EVENT_ID], observed=True).size().unstack(fill_value=0)
     counts = counts.reindex(grid, fill_value=0)
@@ -161,7 +169,7 @@ def template_mix_signals(df: pd.DataFrame, grid: pd.DatetimeIndex, base_n: int) 
     spe = pd.Series((resid**2).sum(axis=1), index=grid)
     z, _ = robust_past_z(spe, base_n, floor=max(1e-6, float(spe.median()) * 0.1))
     rows = []
-    for ws in grid[z >= 3.0]:
+    for ws in grid[(z >= 3.0).to_numpy() & _whole_windows(df, grid)]:
         r = pd.Series(resid[grid.get_loc(ws)], index=top)
         drivers = r.abs().sort_values(ascending=False).head(3)
         evs = [int(e) for e in drivers.index]
@@ -176,6 +184,7 @@ def template_mix_signals(df: pd.DataFrame, grid: pd.DatetimeIndex, base_n: int) 
 
 def _param_frame(df: pd.DataFrame) -> pd.DataFrame:
     cols = [S.COL_LINE_ID, S.COL_TEMPLATE_ID, S.COL_PARAMS, "window", S.COL_ENTITY, S.COL_COMPONENT]
+    cols += [S.COL_TIMESTAMP] if S.COL_TIMESTAMP in df.columns else []
     has_clean = S.COL_CLEAN in df.columns
     sub = df[df[S.COL_PARAMS].astype(str) != ""][cols + ([S.COL_CLEAN] if has_clean else [])]
     if sub.empty:
@@ -222,16 +231,39 @@ def _duration_like_positions(templates: dict[int, str]) -> set[tuple[int, int]]:
     return out
 
 
+_UNIT_SECONDS = {"s": 1.0, "sec": 1.0, "secs": 1.0, "second": 1.0, "seconds": 1.0, "ms": 0.001, "msec": 0.001,
+                 "millisecond": 0.001, "milliseconds": 0.001, "min": 60.0, "mins": 60.0, "minute": 60.0, "minutes": 60.0}
+
+
+def _time_units(texts: dict) -> dict:
+    """(key, k) -> seconds per unit, where the k-th <NUM> is followed by an explicit time unit
+    ('Took <NUM> seconds', '<NUM>ms'). Lets a slow operation be dated back to when it started."""
+    out = {}
+    for key, txt in texts.items():
+        for k, m in enumerate(re.finditer(r"<NUM>\s*([A-Za-z]+)?", txt)):
+            unit = (m.group(1) or "").lower()
+            if unit in _UNIT_SECONDS:
+                out[(key, k)] = _UNIT_SECONDS[unit]
+    return out
+
+
 def param_outlier_signals(df: pd.DataFrame, templates: dict[int, str]) -> list[dict]:
     long = _param_frame(df)
     if long.empty:
         return []
-    dur = _duration_like_positions(templates)
-    cat = _categorical_positions(templates)
-    if cat:
-        long = long[[(t, p) not in cat for t, p in zip(long[S.COL_TEMPLATE_ID], long["pos"])]]
-        if long.empty:
-            return []
+    # positions are counted in the masked text the params came from: the variant's own text when
+    # it has one (a <*> can hold extra numbers), the template otherwise
+    texts = {(int(t), v): (v or templates.get(int(t), "")) for t, v in long[[S.COL_TEMPLATE_ID, "variant"]].drop_duplicates().itertuples(index=False)}
+    dur_k = _duration_like_positions(texts)
+    cat_k = _categorical_positions(texts)
+    unit_k = _time_units(texts)
+    tv = list(zip(long[S.COL_TEMPLATE_ID].astype(int), long["variant"]))
+    long = long[[((t, v), p) not in cat_k for (t, v), p in zip(tv, long["pos"])]]
+    if long.empty:
+        return []
+    tv = list(zip(long[S.COL_TEMPLATE_ID].astype(int), long["variant"]))
+    long = long.assign(dur=[((t, v), p) in dur_k for (t, v), p in zip(tv, long["pos"])],
+                       unit_s=[unit_k.get(((t, v), p), np.nan) for (t, v), p in zip(tv, long["pos"])])
     key = [S.COL_TEMPLATE_ID, "variant", "pos"]
     stats = long.groupby(key)["val"].agg(["size", "median", "nunique"])
     stats = stats[(stats["size"] >= PARAM_MIN_LINES) & (stats["nunique"] >= 3)]
@@ -241,7 +273,6 @@ def param_outlier_signals(df: pd.DataFrame, templates: dict[int, str]) -> list[d
     mad = long.groupby(key)["val"].transform(lambda x: np.median(np.abs(x - np.median(x))))
     scale = np.maximum(1.4826 * mad, np.maximum(np.abs(long["median"]) * 0.02, 1e-6))
     long["z"] = (long["val"] - long["median"]) / scale
-    long["dur"] = [(t, p) in dur for t, p in zip(long[S.COL_TEMPLATE_ID], long["pos"])]
     # durations/sizes are only abnormal when high; other numbers either way
     long["zs"] = np.where(long["dur"], long["z"], long["z"].abs())
     hits = long[long["zs"] >= PARAM_Z]
@@ -263,7 +294,13 @@ def param_outlier_signals(df: pd.DataFrame, templates: dict[int, str]) -> list[d
         best = g.sort_values("zs", ascending=False)
         scope = best[S.COL_ENTITY].iloc[0] or best[S.COL_COMPONENT].iloc[0]
         tpl = templates.get(int(tid), "")
+        extra = {}
+        if is_dur and S.COL_TIMESTAMP in g.columns and g["unit_s"].notna().any():
+            # "Took 42 s" logged at 21:08:10 means the slow operation ran from 21:07:28
+            began = g[S.COL_TIMESTAMP] - pd.to_timedelta(g["val"] * g["unit_s"], unit="s")
+            extra = {"span_start": str(began.min()), "span_end": str(g[S.COL_TIMESTAMP].max())}
         rows.append(_row(ws, "param_outlier", zmax, strength, scope, f"{int(tid)}:{int(pos)}", {
+            **extra,
             "template_id": int(tid), "position": int(pos), "duration_like": is_dur,
             "values": [round(float(v), 3) for v in best["val"].head(5)],
             "normal_median": round(float(g["median"].iloc[0]), 3),
@@ -279,7 +316,7 @@ def volume_signals(df: pd.DataFrame, grid: pd.DatetimeIndex, base_n: int) -> lis
     n = df.groupby("window").size().reindex(grid, fill_value=0).astype(float)
     z, med = robust_past_z(np.log1p(n), base_n, floor=0.15)
     rows = []
-    for ws in grid[z.abs() >= 3.5]:
+    for ws in grid[(z.abs() >= 3.5) & _whole_windows(df, grid)]:
         kind = "spike" if z[ws] > 0 else "drop"
         g = df[df["window"] == ws]
         rows.append(_row(ws, "volume", z[ws], z_strength(abs(z[ws])) * 0.6, "system", kind, {
@@ -296,6 +333,8 @@ def build_signals(cfg: dict | None = None) -> dict:
     minutes = window_minutes(cfg)
     cols = [S.COL_LINE_ID, S.COL_TIMESTAMP, S.COL_COMPONENT, S.COL_LEVEL, S.COL_EVENT_ID, S.COL_TEMPLATE_ID,
             S.COL_CONTENT, S.COL_PARAMS, S.COL_ENTITY]
+    if S.COL_CLEAN in pq.read_schema(cfg["paths"]["parsed"]).names:
+        cols.append(S.COL_CLEAN)  # masked text: per-variant parameter baselines
     df = pq.read_table(cfg["paths"]["parsed"], columns=cols).to_pandas()
     df["window"] = df[S.COL_TIMESTAMP].dt.floor(f"{minutes}min")
     head = df[S.COL_CONTENT].astype(str).str.slice(0, 400)

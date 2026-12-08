@@ -39,14 +39,57 @@ def _candidate_findings(ctx: RunContext, since: pd.Timestamp | None):
         return []
     fused = fuse_windows(sig)
     flagged = fused.index[fused["max_strength"] >= MIN_STRENGTH].tolist()
+    step = pd.Timedelta(minutes=ctx.minutes)
+    # One episode per abnormal ENTITY (vm:, ip:, block:, ...), built from that entity's own windows,
+    # dated back to when its slow operation began. Pooling entities fused a VM's 2-minute slow
+    # spawn with other VMs and with an unrelated periodic API blip into one 8-minute claim.
+    # Windows that only carry system-wide signals form claims of their own, judged on their own.
+    strong = sig[sig["strength"] >= MIN_STRENGTH]
+    ent = strong[strong["scope"].astype(str).str.contains(":")]
+    per_entity: Dict[str, set] = {}
+    covered: set = set()
+    for scope, ws, detail in zip(ent["scope"], ent["window_start"], ent["detail"]):
+        per_entity.setdefault(scope, set()).add(ws)
+        covered.add(ws)
+        began = json.loads(detail).get("span_start")
+        if began:  # the windows the slow operation was already running in belong to this entity too
+            w = pd.Timestamp(began).floor(f"{ctx.minutes}min")
+            while w < ws:
+                covered.add(w)
+                w += step
     out = []
-    for windows in _episodes(flagged, ctx.minutes):
+    for scope, wins in per_entity.items():
+        for windows in _episodes(sorted(wins), ctx.minutes):
+            if since is not None and windows[-1] <= since:
+                continue
+            rows = sig[sig["window_start"].isin(windows) & (sig["strength"] >= MIN_STRENGTH * 0.5)
+                       & sig["scope"].isin([scope, "system"])]
+            f = _finding(rows, fused, windows, ctx.minutes)
+            f.scope = scope
+            _date_back(f, rows, ctx.minutes)
+            out.append(f)
+    for windows in _episodes([w for w in flagged if w not in covered], ctx.minutes):
         if since is not None and windows[-1] <= since:
             continue
         rows = sig[sig["window_start"].isin(windows) & (sig["strength"] >= MIN_STRENGTH * 0.5)]
         out.append(_finding(rows, fused, windows, ctx.minutes))
     out.sort(key=lambda f: -f.score)
     return out
+
+
+def _date_back(f, rows: pd.DataFrame, minutes: int) -> None:
+    """A slow operation ('took 42 s', logged at 21:08:10) was already running at 21:07:28: start the
+    episode at the window where the slowest operation on the claim's own scope began."""
+    starts = []
+    for scope, detail in zip(rows["scope"], rows["detail"]):
+        if scope == f.scope:
+            s = json.loads(detail).get("span_start")
+            if s:
+                starts.append(pd.Timestamp(s))
+    if starts:
+        first = min(starts).floor(f"{minutes}min")
+        if first < pd.Timestamp(f.window_start):
+            f.window_start = str(first)
 
 
 def _pathologist(case: CaseFile, claim: Claim, ctx: RunContext) -> None:
@@ -77,11 +120,13 @@ def _pathologist(case: CaseFile, claim: Claim, ctx: RunContext) -> None:
 
 
 def scan(case: CaseFile, ctx: RunContext, since: pd.Timestamp | None, note: str = "") -> List[str]:
-    existing = [(pd.Timestamp(c.window_start), pd.Timestamp(c.window_end)) for c in case.by_kind(ANOMALY)]
+    # the same scope in an overlapping window is the same episode, and a system-wide candidate
+    # adds nothing to a window already claimed; but two VMs failing in the same minute are two claims
+    existing = [(pd.Timestamp(c.window_start), pd.Timestamp(c.window_end), c.scope) for c in case.by_kind(ANOMALY)]
     made: List[str] = []
     for f in _candidate_findings(ctx, since):
         ws, we = pd.Timestamp(f.window_start), pd.Timestamp(f.window_end)
-        if any(ws < e and s < we for s, e in existing):
+        if any(ws < e and s < we and (sc == f.scope or ":" not in str(f.scope)) for s, e, sc in existing):
             continue
         if len(made) >= MAX_NEW_CLAIMS:
             case.ingest.setdefault("below_cut_candidates", 0)
@@ -162,6 +207,8 @@ def _revise(case: CaseFile, ctx: RunContext, c: Claim) -> str:
         step = pd.Timedelta(minutes=ctx.minutes)
         ws, we = pd.Timestamp(c.window_start), pd.Timestamp(c.window_end)
         near = sig[(sig["window_start"] >= ws - step) & (sig["window_start"] < we + step) & (sig["strength"] >= MIN_STRENGTH * 0.5)] if not sig.empty else sig
+        if ":" in str(c.scope) and not near.empty:
+            near = near[near["scope"] == c.scope]  # an entity's episode grows only with its own signal
         if not near.empty:
             c.window_start = str(min(ws, near["window_start"].min()))
             c.window_end = str(max(we, near["window_start"].max() + step))

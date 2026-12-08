@@ -199,6 +199,50 @@ the VMs in its cited evidence.
 | Cyclic verified, before | 0.06 | 0.14 | 0.09 |
 | Cyclic verified (offline), after | 0.29 | 1.00 | 0.45 |
 
+## Precision fix: claim the right thing, and only once it is not routine
+
+After the recall fix, 17 of 24 verified windows were false. Two causes, both fixed with general
+rules (no threshold was tuned to the labels):
+
+**Detector (shared by both pipelines)**
+- Partial edge windows: the log ends at 21:56:25, so the last minute "dropped" in volume and
+  "changed" in message mix. Volume and template-mix skip windows the log does not fully cover.
+- Per-variant baselines now actually run in the pipeline (`build_signals` loads `clean_content`), and
+  duration/categorical positions are read from the variant's own masked text.
+- A duration with an explicit unit ("Took 42.81 seconds") records `span_start`: the slow operation
+  began 42.8 s before it was logged.
+
+**Sentinel (author)**
+- One episode per abnormal entity (vm:, ip:, ...), dated back to when its slow operation began.
+  Pooling entities had fused a VM's 2-minute slow spawn with other VMs, neighbouring message-mix
+  wobble and a periodic API blip into 6-8 minute claims. System-only windows form their own claims.
+- Two VMs failing in the same minute are two claims (overlap skip is per scope); an entity's
+  "persistence" widening grows only with its own signal.
+
+**Skeptic (verifier)**
+- `routine_drivers`: a system-wide claim made only of message-mix / rare-template signals is rejected
+  when every message type behind it is routine: steady background (in >= 90 % of windows) or a
+  recurring isolated line (seen before, <= 2 per window, never ERROR). The power-state sync warning
+  every ~10-40 min and the hourly usage audit were being verified as incidents.
+- `agreement` counts independent signals: a mix shift driven by the very rare line the rare-template
+  detector already counted is one piece of evidence, not two.
+- Retroactive periodicity (new back edge): a schedule is only visible after it repeats. When a verified
+  claim's (scope, signal) turns out to be periodic, the Skeptic reopens it once with a periodicity
+  challenge (`retro_periodicity` guardrail). This removed the 20:16 / 20:47 API blips that were
+  verified before their 31-minute cadence was visible.
+- Commander denies an appeal whose only "new" warnings are the routine lines the Skeptic weighed.
+
+| detector | window P | window R | window F1 | incident alarm P |
+|---|---|---|---|---|
+| Linear confirmed (shares the detector fixes) | 0.44 | 1.00 | 0.61 | 0.40 |
+| Cyclic raised by Sentinel | 0.33 | 1.00 | 0.50 | 0.29 |
+| Cyclic verified by Skeptic | 0.78 | 1.00 | 0.875 | 1.00 |
+
+The 2 remaining "false" windows are VM d7d68893 at 21:44-21:45: its spawn took 27.6 s vs 20.6 s
+(z 10), in the middle of the 21:42-21:47 incident. It is a real slowdown that the labels do not
+list; raising the 1.25x rule to remove it would be fitting the labels. VM-level: 5 flagged, 4 of
+them labelled (precision 0.8, recall 1.0).
+
 ## Human gate: "Leave it to Commander"
 
 `human="commander"` (UI: HUMAN GATE -> Leave it to Commander; CLI `--human commander`) lets the

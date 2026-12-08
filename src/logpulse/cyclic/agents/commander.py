@@ -55,6 +55,8 @@ def decide_appeals(case: CaseFile, ctx: RunContext) -> str:
             ap.status, ap.decision_note = "denied", f"{len(new) - len(real)} cited line(s) do not exist in the log"
         elif "periodicity" in failed:
             ap.status, ap.decision_note = "denied", "rejected as a schedule-driven pattern; new records do not change that"
+        elif "routine_drivers" in failed and bad[S.COL_EVENT_ID].isin(c.data.get("routine_events", [])).all():
+            ap.status, ap.decision_note = "denied", "the only warnings cited are the recurring routine lines the Skeptic already weighed"
         elif len(bad) >= 1:
             ap.status, ap.decision_note = "granted", f"{len(bad)} new error/warning record(s) on {scope} were never weighed"
         else:
