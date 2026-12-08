@@ -237,7 +237,7 @@ export interface PipelineJobStatus {
   error?: string;
 }
 
-function getApiBase(): string {
+export function getApiBase(): string {
   if (typeof window !== "undefined") {
     return process.env.NEXT_PUBLIC_API_URL || `http://${window.location.hostname}:8000`;
   }

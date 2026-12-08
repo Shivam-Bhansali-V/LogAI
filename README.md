@@ -52,3 +52,17 @@ uvicorn logpulse.api.server:app --app-dir src --port 8000      # API docs at /do
 ```
 
 Set `GROQ_API_KEY` in `.env` to enable the LLM Advisor; without it everything runs rule-based.
+
+## Cyclic, self-correcting orchestration
+
+A second LangGraph orchestrator (`src/logpulse/cyclic/`) runs Sentinel, Investigator, Forecaster
+and Skeptic in a loop around a plain-code Router, with a Commander report and a human approval
+gate (`interrupt()`). Claims are challenged, revised, reopened, disputed and appealed until nothing
+is open; replay reveals new log windows and past forecasts are scored against what happened.
+Design, back edges and guardrails: [docs/CYCLIC_ORCHESTRATION.md](docs/CYCLIC_ORCHESTRATION.md).
+
+```bash
+python scripts/run_cyclic.py                       # OpenStack abnormal log, Groq LLM
+python scripts/run_cyclic.py --no-llm              # offline
+python scripts/run_cyclic.py --human interactive   # approve/reject yourself
+```

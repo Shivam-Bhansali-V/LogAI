@@ -13,4 +13,5 @@ def get_logger(name: str) -> logging.Logger:
         )
         logger.addHandler(handler)
         logger.setLevel(logging.INFO)
+        logger.propagate = False  # "cyclic.llm" must not print again through "cyclic"
     return logger
