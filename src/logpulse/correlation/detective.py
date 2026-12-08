@@ -1,241 +1,228 @@
-"""Agent 3: Detective (Correlation & Enrichment) — builds timeline, dependency context, and NetworkX RCA graph."""
+"""Agent 3: Detective — incidents, a timeline and root causes ranked on a "precedes" graph.
+
+The graph is learned from the log itself, never from a hand-written topology:
+for each pair of units (services, or templates when the log has a single
+service) A -> B, with "trouble" = error/failure or rare-template records,
+
+    support(A, B) = windows where A has trouble and B's trouble starts after A's onset
+                    within HORIZON windows
+    lift(A, B)    = P(B follows | A) / P(B within HORIZON windows of a random window)
+
+An edge is kept when support >= MIN_SUPPORT and lift >= MIN_LIFT. Root causes are
+the units active in incidents, ranked by earliness, downstream reach on the
+graph and severity.
+"""
 
 from __future__ import annotations
 
 import json
 import time
 from collections import defaultdict
-from pathlib import Path
 from typing import Any, Dict, List
 
 import networkx as nx
+import numpy as np
 import pandas as pd
 import pyarrow.parquet as pq
 
 from logpulse import state as S
-from logpulse.config import load_config, load_dependencies_config
-from logpulse.logger import get_logger
+from logpulse.config import load_config
 from logpulse.correlation.incidents import build_incidents_from_findings
+from logpulse.detection.signals import FAILURE_RE, RARE_BELOW
+from logpulse.logger import get_logger
+from logpulse.runmeta import window_minutes
 
 log = get_logger("detective")
 
+HORIZON_WINDOWS = 2
+MIN_SUPPORT = 2
+MIN_LIFT = 1.5
+MAX_UNITS = 60
+EVIDENCE_PER_CAUSE = 5
 
-def run_detective(cfg: dict | None = None) -> dict:
-    """Correlate anomalies across services/traces/time and rank candidate root causes."""
-    cfg = cfg or load_config()
-    deps_cfg = load_dependencies_config()
-    start = time.time()
 
-    verified_path = Path(cfg["paths"]["verified"])
-    findings_path = Path(cfg["paths"]["findings"])
-    parsed_path = Path(cfg["paths"]["parsed"])
+def load_trouble(cfg: dict, minutes: int) -> pd.DataFrame:
+    """Records that look like trouble (severe/failure text or rare template), with their window."""
+    cols = [S.COL_LINE_ID, S.COL_TIMESTAMP, S.COL_COMPONENT, S.COL_LEVEL, S.COL_EVENT_ID, S.COL_CONTENT]
+    df = pq.read_table(cfg["paths"]["parsed"], columns=cols).to_pandas()
+    rare = df.groupby(S.COL_EVENT_ID).cumcount() < RARE_BELOW
+    severe = df[S.COL_LEVEL].isin(S.SEVERE_LEVELS)
+    failure = (df[S.COL_LEVEL] != "DEBUG") & df[S.COL_CONTENT].astype(str).str.slice(0, 400).str.contains(FAILURE_RE, na=False)
+    out = df[severe | failure | rare].copy()
+    out["severe"] = (severe | failure)[out.index]
+    out["window"] = out[S.COL_TIMESTAMP].dt.floor(f"{minutes}min")
+    out[S.COL_COMPONENT] = out[S.COL_COMPONENT].astype(str).replace("", "unknown")
+    del df
+    return out
 
-    with open(verified_path, "r", encoding="utf-8") as f:
-        verified = json.load(f)
-    with open(findings_path, "r", encoding="utf-8") as f:
-        findings_doc = json.load(f)
-    with open(cfg["paths"]["templates"], "r", encoding="utf-8") as f:
-        catalog = json.load(f)
 
-    event_names = {e["event_id"]: e["representative"] for e in catalog.get("events", [])}
-    dep_map: Dict[str, List[str]] = deps_cfg.get("dependencies", {})
-    env_meta = deps_cfg.get("environments", {}).get("default", {"environment": "production", "version": "unknown"})
+def learn_precedes_graph(trouble: pd.DataFrame, unit_col: str, grid: pd.DatetimeIndex, minutes: int) -> List[Dict[str, Any]]:
+    onset = trouble.groupby(["window", unit_col])[S.COL_TIMESTAMP].min().unstack()
+    onset = onset.reindex(grid)
+    units = trouble[unit_col].value_counts().index[:MAX_UNITS]
+    onset = onset[[u for u in units if u in onset.columns]]
+    n = len(grid)
+    if n < 3 or onset.shape[1] < 2:
+        return []
+    active = onset.notna().to_numpy()
+    times = onset.to_numpy(dtype="datetime64[ns]")
+    horizon = pd.Timedelta(minutes=minutes * HORIZON_WINDOWS).to_timedelta64()
 
-    active_findings = [
-        f for f in findings_doc.get("top_findings", []) or verified.get("findings", [])
-        if f.get("verdict") in (S.CONFIRMED, S.DOWNGRADED)
-    ]
+    # base rate: B shows trouble somewhere in a window span of HORIZON+1 windows
+    cs = np.vstack([np.zeros((1, active.shape[1])), np.cumsum(active, axis=0)])
+    idx = np.arange(n)
+    hi = np.minimum(idx + HORIZON_WINDOWS + 1, n)
+    base = ((cs[hi] - cs[idx]) > 0).mean(axis=0)
 
-    window_sec = int(cfg.get("correlation", {}).get("window_seconds", 300))
-    incidents = build_incidents_from_findings(active_findings, gap_seconds=max(window_sec, 600))
+    edges = []
+    names = list(onset.columns)
+    for a in range(len(names)):
+        rows_a = np.where(active[:, a])[0]
+        if len(rows_a) < MIN_SUPPORT:
+            continue
+        for b in range(len(names)):
+            if a == b or base[b] <= 0:
+                continue
+            follows, lags = 0, []
+            for w in rows_a:
+                t0 = times[w, a]
+                seg = times[w : min(w + HORIZON_WINDOWS + 1, n), b]
+                seg = seg[~np.isnat(seg)]
+                after = seg[(seg > t0) & (seg <= t0 + horizon)]
+                if len(after):
+                    follows += 1
+                    lags.append((after.min() - t0) / np.timedelta64(1, "s"))
+            if follows < MIN_SUPPORT:
+                continue
+            lift = (follows / len(rows_a)) / base[b]
+            if lift >= MIN_LIFT:
+                edges.append({
+                    "source": str(names[a]), "target": str(names[b]), "relation": "precedes",
+                    "lift": round(float(lift), 3), "support": int(follows),
+                    "confidence": round(follows / len(rows_a), 3),
+                    "lag_seconds": round(float(np.median(lags)), 1),
+                })
+    return edges
 
-    cols = [S.COL_TIMESTAMP, S.COL_COMPONENT, S.COL_MIDPLANE, S.COL_NODE, S.COL_LEVEL, S.COL_TRACE_ID, S.COL_EVENT_ID, S.COL_ERROR_CODE, S.COL_CONTENT]
-    df = pq.read_table(parsed_path, columns=cols).to_pandas()
-    df["is_severe"] = df[S.COL_LEVEL].isin(S.SEVERE_LEVELS)
 
-    G = nx.DiGraph()
-    timeline: List[Dict[str, Any]] = []
-    max_timeline = int(cfg.get("correlation", {}).get("max_timeline_events", 150))
-
-    # 1. Focus on severe/warning events inside active anomaly windows (or all severe events if none)
-    if active_findings:
-        mask = pd.Series(False, index=df.index)
-        for af in active_findings[:15]:
-            s, e = pd.Timestamp(af["window_start"]), pd.Timestamp(af["window_end"])
-            mask |= (df[S.COL_TIMESTAMP] >= s) & (df[S.COL_TIMESTAMP] <= e)
-        sub = df[mask & (df["is_severe"] | (df[S.COL_LEVEL] == "WARNING"))].copy()
-        if sub.empty:
-            sub = df[mask].head(300).copy()
-    else:
-        sub = df[df["is_severe"]].head(300).copy()
-
+def rank_root_causes(sub: pd.DataFrame, unit_col: str, G: nx.DiGraph, names: Dict[int, str]) -> List[Dict[str, Any]]:
     if sub.empty:
-        sub = df.head(100).copy()
-
-    sub = sub.sort_values(S.COL_TIMESTAMP)
-
-    # 2. Compute service/component statistics & earliest onset
-    comp_stats: Dict[str, Dict[str, Any]] = {}
-    for comp, grp in sub.groupby(S.COL_COMPONENT):
-        comp_str = str(comp)
-        sev_cnt = int(grp["is_severe"].sum())
-        warn_cnt = int((grp[S.COL_LEVEL] == "WARNING").sum())
-        earliest = grp[S.COL_TIMESTAMP].min()
-        top_eid = int(grp[S.COL_EVENT_ID].value_counts().index[0])
-        comp_stats[comp_str] = {
-            "component": comp_str,
-            "environment": env_meta.get("environment", "production"),
-            "version": env_meta.get("version", "v1"),
-            "total_events": int(len(grp)),
-            "severe_events": sev_cnt,
-            "warning_events": warn_cnt,
-            "earliest_onset": str(earliest),
-            "earliest_ts": earliest,
-            "unique_traces": int(grp[S.COL_TRACE_ID].nunique()),
-            "top_event_id": top_eid,
-            "top_template": event_names.get(top_eid, ""),
-            "dependencies_downstream": dep_map.get(comp_str, []),
-        }
-        G.add_node(
-            f"svc:{comp_str}",
-            kind="service",
-            label=comp_str,
-            severe_events=sev_cnt,
-            total_events=int(len(grp)),
-            earliest_onset=str(earliest),
-            environment=env_meta.get("environment", "production"),
-        )
-
-    # 3. Add YAML dependency edges
-    for src, targets in dep_map.items():
-        if f"svc:{src}" in G:
-            for tgt in targets:
-                if f"svc:{tgt}" in G:
-                    G.add_edge(f"svc:{src}", f"svc:{tgt}", relation="depends_on", weight=1.5)
-
-    # 4. Add trace_id / temporal precedence edges across services & top templates
-    trace_groups = sub[sub[S.COL_TRACE_ID].astype(str) != ""].groupby(S.COL_TRACE_ID)
-    edge_weights: Dict[tuple[str, str], int] = defaultdict(int)
-    for _, tgrp in trace_groups:
-        comps = tgrp[S.COL_COMPONENT].astype(str).tolist()
-        for a, b in zip(comps, comps[1:]):
-            if a != b:
-                edge_weights[(f"svc:{a}", f"svc:{b}")] += 1
-
-    # Temporal precedence across component onset times
-    ordered_comps = sorted(comp_stats.values(), key=lambda x: x["earliest_ts"])
-    for i, c1 in enumerate(ordered_comps):
-        for c2 in ordered_comps[i + 1 : i + 4]:
-            delta = (c2["earliest_ts"] - c1["earliest_ts"]).total_seconds()
-            if 0 <= delta <= window_sec:
-                G.add_edge(
-                    f"svc:{c1['component']}",
-                    f"svc:{c2['component']}",
-                    relation="precedes",
-                    delta_seconds=round(delta, 1),
-                    weight=1.0,
-                )
-
-    for (u, v), w in list(edge_weights.items())[:40]:
-        if G.has_edge(u, v):
-            G[u][v]["weight"] = float(G[u][v].get("weight", 1.0)) + w
-        else:
-            G.add_edge(u, v, relation="shared_trace", weight=float(w))
-
-    # 5. Add top severe template nodes connected to their emitting services
-    top_ev_rows = sub[sub["is_severe"]].groupby([S.COL_EVENT_ID, S.COL_COMPONENT]).size().sort_values(ascending=False).head(12)
-    for (eid, comp), cnt in top_ev_rows.items():
-        ev_node = f"evt:{int(eid)}"
-        tmpl = event_names.get(int(eid), f"Event {eid}")
-        if ev_node not in G:
-            G.add_node(ev_node, kind="event", label=tmpl[:64], event_id=int(eid), count=int(cnt))
-        G.add_edge(f"svc:{comp}", ev_node, relation="emits", weight=float(cnt))
-
-    # 6. Rank candidate root causes by earliest onset + downstream impact (out_degree / centrality) + severity
+        return []
+    t_min, t_max = sub[S.COL_TIMESTAMP].min(), sub[S.COL_TIMESTAMP].max()
+    span = max(1.0, (t_max - t_min).total_seconds())
+    total_sev = max(1, int(sub["severe"].sum()))
+    units = set(sub[unit_col])
     try:
-        pr = nx.pagerank(G.reverse(copy=True)) if len(G) > 0 else {}
+        reach = nx.pagerank(G.reverse(copy=True), weight="lift") if G.number_of_edges() else {}
     except Exception:
-        pr = {n: 0.1 for n in G.nodes()}
-
-    min_ts = min((c["earliest_ts"] for c in comp_stats.values()), default=pd.Timestamp.now("UTC").tz_localize(None))
-    max_ts = max((c["earliest_ts"] for c in comp_stats.values()), default=min_ts)
-    span = max(1.0, (max_ts - min_ts).total_seconds())
-
-    root_causes: List[Dict[str, Any]] = []
-    for comp_str, st in comp_stats.items():
-        node_id = f"svc:{comp_str}"
-        earliness = 1.0 - ((st["earliest_ts"] - min_ts).total_seconds() / span)
-        out_deg = G.out_degree(node_id) if node_id in G else 0
-        downstream_impact = min(1.0, (out_deg / max(1, len(comp_stats))) + float(pr.get(node_id, 0.0)))
-        sev_factor = min(1.0, st["severe_events"] / max(1, sum(x["severe_events"] for x in comp_stats.values())))
-        rc_score = round(0.40 * earliness + 0.35 * downstream_impact + 0.25 * sev_factor, 4)
-
-        root_causes.append({
-            "rank": 0,
-            "service": comp_str,
-            "root_cause_score": rc_score,
-            "earliest_onset": st["earliest_onset"],
-            "severe_events": st["severe_events"],
-            "warning_events": st["warning_events"],
-            "downstream_services": list(G.successors(node_id)) if node_id in G else [],
-            "environment": st["environment"],
-            "version": st["version"],
-            "top_template": st["top_template"],
+        reach = {}
+    rows = []
+    for unit, g in sub.groupby(unit_col):
+        onset = g[S.COL_TIMESTAMP].min()
+        earliness = 1.0 - (onset - t_min).total_seconds() / span
+        downstream = [v for v in G.successors(unit) if v in units] if unit in G else []
+        down_score = min(1.0, len(downstream) / max(1, len(units) - 1) + float(reach.get(unit, 0.0)))
+        sev = int(g["severe"].sum())
+        score = 0.4 * earliness + 0.35 * down_score + 0.25 * sev / total_sev
+        top_eid = int(g[S.COL_EVENT_ID].value_counts().index[0])
+        ev = g.sort_values(["severe", S.COL_TIMESTAMP], ascending=[False, True])
+        rows.append({
+            "service": str(unit),
+            "root_cause_score": round(float(score), 4),
+            "earliest_onset": str(onset),
+            "severe_events": sev,
+            "downstream_services": downstream,
+            "top_template": names.get(top_eid, ""),
+            "evidence_line_ids": [int(x) for x in ev[S.COL_LINE_ID].head(EVIDENCE_PER_CAUSE)],
             "rationale": (
-                f"Earliest severe onset at {st['earliest_onset']} with {st['severe_events']} severe events "
-                f"and {out_deg} downstream causal/dependency links."
+                f"first trouble at {onset}, {sev} error/failure records, precedes "
+                f"{len(downstream)} other affected unit(s) on the learned graph"
+                + (f" ({', '.join(downstream[:3])})" if downstream else "")
             ),
         })
+    rows.sort(key=lambda r: -r["root_cause_score"])
+    for i, r in enumerate(rows):
+        r["rank"] = i + 1
+        nxt = rows[i + 1]["root_cause_score"] if i + 1 < len(rows) else 0.0
+        r["margin"] = round(r["root_cause_score"] - nxt, 4)
+    return [{"rank": r.pop("rank"), **r} for r in rows]
 
-    root_causes.sort(key=lambda r: -r["root_cause_score"])
-    for i, rc in enumerate(root_causes, start=1):
-        rc["rank"] = i
 
-    # 7. Build bounded timeline
-    step = max(1, len(sub) // max_timeline)
-    for _, row in sub.iloc[::step].head(max_timeline).iterrows():
-        timeline.append({
-            "timestamp": str(row[S.COL_TIMESTAMP]),
-            "service": str(row[S.COL_COMPONENT]),
-            "node": str(row[S.COL_NODE]),
-            "level": str(row[S.COL_LEVEL]),
-            "trace_id": str(row[S.COL_TRACE_ID]),
-            "event_id": int(row[S.COL_EVENT_ID]),
-            "template": event_names.get(int(row[S.COL_EVENT_ID]), "")[:100],
-            "message": str(row[S.COL_CONTENT])[:160],
-        })
+def run_detective(cfg: dict | None = None) -> dict:
+    cfg = cfg or load_config()
+    start = time.time()
+    ccfg = cfg.get("correlation", {})
+    minutes = window_minutes(cfg)
 
-    graph_payload = {
-        "nodes": [
-            {"id": n, **G.nodes[n], "degree": int(G.degree(n))}
-            for n in list(G.nodes())[: int(cfg.get("correlation", {}).get("max_graph_nodes", 45))]
-        ],
-        "edges": [
-            {"source": u, "target": v, **data}
-            for u, v, data in G.edges(data=True)
-        ],
-    }
+    with open(cfg["paths"]["verified"], "r", encoding="utf-8") as f:
+        verified = json.load(f)
+    with open(cfg["paths"]["templates"], "r", encoding="utf-8") as f:
+        names = {e["event_id"]: e["representative"] for e in json.load(f).get("events", [])}
+
+    incidents = build_incidents_from_findings(verified.get("findings", []), gap_seconds=max(600, 2 * minutes * 60))
+    grid = pd.DatetimeIndex(pd.read_parquet(cfg["paths"]["features"], columns=["window"])["window"])
+    trouble = load_trouble(cfg, minutes)
+
+    # services when the log has several with trouble, else templates
+    multi = trouble[S.COL_COMPONENT].nunique() >= 2
+    method = "lift_graph" if multi else "template_graph"
+    unit_col = "unit"
+    trouble[unit_col] = trouble[S.COL_COMPONENT] if multi else "E" + trouble[S.COL_EVENT_ID].astype(int).astype(str)
+
+    edges = learn_precedes_graph(trouble, unit_col, grid, minutes)
+    G = nx.DiGraph()
+    for e in edges:
+        G.add_edge(e["source"], e["target"], **{k: v for k, v in e.items() if k not in ("source", "target")})
+
+    in_inc = pd.Series(False, index=trouble.index)
+    for inc in incidents:
+        s, e = pd.Timestamp(inc["start"]), pd.Timestamp(inc["end"])
+        sub_mask = (trouble[S.COL_TIMESTAMP] >= s) & (trouble[S.COL_TIMESTAMP] < e)
+        in_inc |= sub_mask
+        cands = rank_root_causes(trouble[sub_mask], unit_col, G, names)
+        inc["root_cause_candidates"] = [{"service": c["service"], "score": c["root_cause_score"]} for c in cands[:3]]
+    focus = trouble[in_inc] if in_inc.any() else trouble[trouble["severe"]]
+    root_causes = rank_root_causes(focus, unit_col, G, names)
+
+    max_tl = int(ccfg.get("max_timeline_events", 150))
+    tl = focus.sort_values(["severe", S.COL_TIMESTAMP], ascending=[False, True]).drop_duplicates([unit_col, S.COL_EVENT_ID])
+    tl = tl.head(max_tl).sort_values(S.COL_TIMESTAMP)
+    timeline = [{
+        "timestamp": str(r[S.COL_TIMESTAMP]), "line_id": int(r[S.COL_LINE_ID]), "service": str(r[unit_col]),
+        "level": str(r[S.COL_LEVEL]), "event_id": int(r[S.COL_EVENT_ID]),
+        "template": names.get(int(r[S.COL_EVENT_ID]), "")[:100], "message": str(r[S.COL_CONTENT])[:160],
+    } for _, r in tl.iterrows()]
+
+    counts = trouble.groupby(unit_col).agg(lines=(S.COL_LINE_ID, "size"), severe=("severe", "sum"))
+    keep = set(G.nodes) | {r["service"] for r in root_causes[:10]}
+    keep = sorted(keep, key=lambda u: -int(counts["lines"].get(u, 0)))[: int(ccfg.get("max_graph_nodes", 45))]
+    nodes = [{"id": u, "kind": "service" if multi else "template", "label": u if multi else names.get(int(u[1:]), u)[:64],
+              "trouble_lines": int(counts["lines"].get(u, 0)), "severe_lines": int(counts["severe"].get(u, 0))} for u in keep]
+    keep_set = set(keep)
+    graph_payload = {"method": method, "nodes": nodes,
+                     "edges": [e for e in edges if e["source"] in keep_set and e["target"] in keep_set]}
 
     correlation_payload = {
+        "method": method,
         "incidents": incidents,
         "root_causes": root_causes[:10],
         "timeline": timeline,
-        "graph_stats": {"nodes": G.number_of_nodes(), "edges": G.number_of_edges()},
-        "environment": env_meta,
+        "graph_stats": {"nodes": len(nodes), "edges": len(graph_payload["edges"]), "units_seen": int(trouble[unit_col].nunique()),
+                        "horizon_windows": HORIZON_WINDOWS, "min_support": MIN_SUPPORT, "min_lift": MIN_LIFT},
     }
-
     with open(cfg["paths"]["evidence_graph"], "w", encoding="utf-8") as f:
-        json.dump(graph_payload, f, indent=2)
+        json.dump(graph_payload, f, indent=2, default=str)
     with open(cfg["paths"]["correlation"], "w", encoding="utf-8") as f:
-        json.dump(correlation_payload, f, indent=2)
+        json.dump(correlation_payload, f, indent=2, default=str)
 
     summary = {
         "agent": "detective",
+        "method": method,
         "incidents": len(incidents),
         "root_causes": len(root_causes),
         "top_root_cause": root_causes[0]["service"] if root_causes else "none",
-        "graph_nodes": G.number_of_nodes(),
-        "graph_edges": G.number_of_edges(),
+        "graph_nodes": len(nodes),
+        "graph_edges": len(graph_payload["edges"]),
         "seconds": round(time.time() - start, 1),
     }
     log.info(f"Done: {summary}")

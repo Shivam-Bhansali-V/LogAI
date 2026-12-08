@@ -29,3 +29,18 @@ def test_signals_and_verdicts_on_hdfs_2k(tmp_path, monkeypatch):
         if max(s["strength"] for s in f["signals"]) >= EXTREME:
             assert f["verdict"] == "confirmed"
         assert all(e.startswith("L") for e in f["evidence"])
+
+
+def test_lift_graph_incidents_and_root_causes(tmp_path, monkeypatch):
+    monkeypatch.setenv("LLM_PROVIDER", "none")
+    run = tmp_path / "os"
+    run_pipeline(dataset_id="custom_x", raw_path="data/raw/loghub_2k/OpenStack_2k.log", processed_dir=run)
+    cfg = load_config(processed_dir=run)
+    corr = json.loads(cfg["paths"]["correlation"].read_text())
+    graph = json.loads(cfg["paths"]["evidence_graph"].read_text())
+    assert corr["method"] in ("lift_graph", "template_graph")
+    assert corr["incidents"] and corr["incidents"][0]["incident_id"] == "INC-001"
+    assert corr["root_causes"][0]["rank"] == 1 and corr["root_causes"][0]["evidence_line_ids"]
+    assert all({"timestamp", "line_id", "service"} <= set(t) for t in corr["timeline"])
+    for e in graph["edges"]:
+        assert e["relation"] == "precedes" and e["lift"] >= 1.5 and e["support"] >= 2
