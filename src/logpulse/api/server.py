@@ -314,3 +314,41 @@ def get_prediction(dataset: str = "bgl_2k"):
 def ask_advisor(req: AdvisorRequest):
     store = _resolve_store(req.dataset_id)
     return answer_question(req.question, cfg=store.cfg)
+
+
+@app.get("/api/signals")
+def get_signals(dataset: str = "bgl_2k", signal: Optional[str] = None, limit: int = 200):
+    store = _resolve_store(dataset)
+    return {"signals": store.get_signals(signal, limit=limit)}
+
+
+@app.get("/api/incidents")
+def get_incidents(dataset: str = "bgl_2k"):
+    corr = _resolve_store(dataset).load_json("correlation", {})
+    return {"method": corr.get("method"), "incidents": corr.get("incidents", []), "timeline": corr.get("timeline", [])}
+
+
+@app.get("/api/graph")
+def get_graph(dataset: str = "bgl_2k"):
+    return _resolve_store(dataset).load_json("evidence_graph", {"nodes": [], "edges": []})
+
+
+@app.get("/api/precursors")
+def get_precursors(dataset: str = "bgl_2k"):
+    return _resolve_store(dataset).load_json("precursors", {"precursors": [], "note": "not available in this run"})
+
+
+@app.get("/api/verification")
+def get_verification(dataset: str = "bgl_2k"):
+    return _resolve_store(dataset).load_json("verification", {"note": "not available in this run"})
+
+
+@app.get("/api/recommendations")
+def get_recommendations(dataset: str = "bgl_2k"):
+    return _resolve_store(dataset).load_json("recommendations", {})
+
+
+@app.get("/api/lines")
+def get_lines(dataset: str = "bgl_2k", ids: str = ""):
+    line_ids = [int(x) for x in re.findall(r"\d+", ids)][:20]
+    return {"lines": _resolve_store(dataset).get_lines(line_ids)}

@@ -107,11 +107,41 @@ class EvidenceStore:
         path = Path(self.cfg["paths"]["parsed"])
         if not path.exists() or not keyword:
             return []
-        cols = [S.COL_TIMESTAMP, S.COL_COMPONENT, S.COL_LEVEL, S.COL_TRACE_ID, S.COL_CONTENT]
+        cols = [S.COL_LINE_ID, S.COL_TIMESTAMP, S.COL_COMPONENT, S.COL_LEVEL, S.COL_TRACE_ID, S.COL_CONTENT]
         df = pq.read_table(path, columns=cols).to_pandas()
         mask = df[S.COL_CONTENT].astype(str).str.contains(keyword, case=False, regex=False, na=False)
         hits = df[mask].head(limit)
         return [
-            f"{r[S.COL_TIMESTAMP]} | {r[S.COL_COMPONENT]} | {r[S.COL_LEVEL]} | {r[S.COL_TRACE_ID]} | {str(r[S.COL_CONTENT])[:160]}"
+            f"L{r[S.COL_LINE_ID]} | {r[S.COL_TIMESTAMP]} | {r[S.COL_COMPONENT]} | {r[S.COL_LEVEL]} | {r[S.COL_TRACE_ID]} | {str(r[S.COL_CONTENT])[:160]}"
             for _, r in hits.iterrows()
         ]
+
+    def get_lines(self, line_ids: List[int]) -> List[Dict[str, Any]]:
+        """Records by line id (at most 20), for citing evidence as L<id>."""
+        path = Path(self.cfg["paths"]["parsed"])
+        ids = sorted({int(i) for i in line_ids})[:20]
+        if not path.exists() or not ids:
+            return []
+        cols = [S.COL_LINE_ID, S.COL_TIMESTAMP, S.COL_COMPONENT, S.COL_LEVEL, S.COL_ENTITY, S.COL_EVENT_ID, S.COL_CONTENT]
+        df = pq.read_table(path, columns=cols, filters=[(S.COL_LINE_ID, "in", ids)]).to_pandas()
+        return [
+            {"line": f"L{int(r[S.COL_LINE_ID])}", "line_id": int(r[S.COL_LINE_ID]), "timestamp": str(r[S.COL_TIMESTAMP]),
+             "service": str(r[S.COL_COMPONENT]), "level": str(r[S.COL_LEVEL]), "entity": str(r[S.COL_ENTITY]),
+             "event_id": int(r[S.COL_EVENT_ID]), "content": str(r[S.COL_CONTENT])[:300]}
+            for _, r in df.iterrows()
+        ]
+
+    def get_signals(self, signal: Optional[str] = None, limit: int = 15) -> List[Dict[str, Any]]:
+        path = Path(self.cfg["paths"]["signals"])
+        if not path.exists():
+            return []
+        sig = pd.read_parquet(path)
+        if signal:
+            sig = sig[sig["signal"] == signal]
+        sig = sig.sort_values("strength", ascending=False).head(limit)
+        out = []
+        for _, r in sig.iterrows():
+            d = json.loads(r["detail"])
+            out.append({"window_start": str(r["window_start"]), "signal": r["signal"], "strength": float(r["strength"]),
+                        "scope": r["scope"], "key": r["key"], "why": d.get("why", ""), "line_ids": d.get("line_ids", [])[:5]})
+        return out

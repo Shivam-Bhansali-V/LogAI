@@ -33,3 +33,9 @@ def test_cached_dataset_endpoints():
         assert asyncio.run(_get(f"/api/anomalies?dataset={ds}")).status_code == 200
         assert asyncio.run(_get(f"/api/root-cause?dataset={ds}")).status_code == 200
         assert asyncio.run(_get(f"/api/prediction?dataset={ds}")).status_code == 200
+
+
+def test_a4_endpoints():
+    for path in ("signals", "incidents", "graph", "precursors", "verification", "recommendations", "lines?ids=1,2"):
+        r = asyncio.run(_get(f"/api/{path}{'&' if '?' in path else '?'}dataset=hdfs_synthetic"))
+        assert r.status_code == 200, path

@@ -1,4 +1,4 @@
-"""LangGraph 5-Agent Supervisor StateGraph with conditional routing and progress callbacks."""
+"""LangGraph StateGraph: ingest -> doctor -> skeptic -> correlate -> predict -> advise -> verify."""
 
 from __future__ import annotations
 
@@ -12,12 +12,15 @@ from typing import Any, Callable, Dict, Optional
 from langgraph.graph import END, START, StateGraph
 
 from logpulse.agents.advisor_agent import run_advisor_agent
-from logpulse.agents.anomaly_agent import run_anomaly_agent
+from logpulse.agents.verify_bridge import verify
 from logpulse.agents.correlation_agent import run_correlation_agent
 from logpulse.agents.ingestion_agent import run_ingestion_agent
 from logpulse.agents.prediction_agent import run_prediction_agent
 from logpulse.config import load_config
 from logpulse.correlation.evidence_store import EvidenceStore
+from logpulse.detection.doctor import run_doctor
+from logpulse.detection.findings import run_findings
+from logpulse.detection.skeptic import run_skeptic
 from logpulse.logger import get_logger
 from logpulse.state import AgentStepTrace, LogPulseState
 
@@ -65,24 +68,30 @@ def build_graph(progress_cb: Optional[Callable[[str], None]] = None):
             "agent_trace": trace,
         }
 
-    def node_anomaly(state: LogPulseState) -> Dict[str, Any]:
-        _notify("anomaly")
+    def node_doctor(state: LogPulseState) -> Dict[str, Any]:
+        _notify("doctor")
+        t0 = time.time()
+        d = run_doctor(_cfg_from_state(state))
+        trace = list(state.agent_trace) + [
+            AgentStepTrace(agent="Agent 2a: Doctor (signals)", seconds=round(time.time() - t0, 2), summary=d)
+        ]
+        return {"anomaly_summary": d, "agent_trace": trace}
+
+    def node_skeptic(state: LogPulseState) -> Dict[str, Any]:
+        _notify("skeptic")
         t0 = time.time()
         cfg = _cfg_from_state(state)
-        res = run_anomaly_agent(cfg)
-        elapsed = round(time.time() - t0, 2)
-        d, s = res["doctor"], res["skeptic"]
-
-        has_anom = (s["confirmed"] + s["downgraded"]) > 0
+        s = run_skeptic(cfg)
+        run_findings(cfg)
         trace = list(state.agent_trace) + [
-            AgentStepTrace(agent="Agent 2: Anomaly Detection", seconds=elapsed, summary={**d, **s})
+            AgentStepTrace(agent="Agent 2b: Skeptic", seconds=round(time.time() - t0, 2), summary=s)
         ]
         return {
-            "anomaly_summary": {**d, **s},
+            "anomaly_summary": {**state.anomaly_summary, **s},
             "confirmed_count": s["confirmed"],
             "downgraded_count": s["downgraded"],
             "rejected_count": s["rejected"],
-            "has_anomalies": has_anom,
+            "has_anomalies": (s["confirmed"] + s["downgraded"]) > 0,
             "agent_trace": trace,
         }
 
@@ -141,17 +150,36 @@ def build_graph(progress_cb: Optional[Callable[[str], None]] = None):
             "agent_trace": trace,
         }
 
+    def node_verify(state: LogPulseState) -> Dict[str, Any]:
+        _notify("verify")
+        t0 = time.time()
+        cfg = _cfg_from_state(state)
+        store = EvidenceStore(cfg)
+        sources = {k: store.load_json(k, {}) for k in ("findings", "correlation", "prediction", "precursors")}
+        recs = store.load_json("recommendations", {})
+        text = " ".join([recs.get("executive_summary", "")] + [f"{r['title']}." for r in recs.get("recommendations", [])])
+        res = verify(text, [{"tool": f"read_{k}", "args": {}, "output": v} for k, v in sources.items()], cfg)
+        summary = {"dropped": res.get("dropped", 0), "claims": len(res.get("claims", [])),
+                   "confidence_after": res.get("confidence_after")}
+        trace = list(state.agent_trace) + [
+            AgentStepTrace(agent="Verifier", seconds=round(time.time() - t0, 2), summary=summary)
+        ]
+        return {"validation_summary": summary, "agent_trace": trace}
+
     builder = StateGraph(LogPulseState)
     builder.add_node("ingest", node_ingest)
-    builder.add_node("anomaly", node_anomaly)
+    builder.add_node("doctor", node_doctor)
+    builder.add_node("skeptic", node_skeptic)
     builder.add_node("correlate", node_correlate)
     builder.add_node("predict", node_predict)
     builder.add_node("advise", node_advise)
+    builder.add_node("verify", node_verify)
 
     builder.add_edge(START, "ingest")
-    builder.add_edge("ingest", "anomaly")
+    builder.add_edge("ingest", "doctor")
+    builder.add_edge("doctor", "skeptic")
     builder.add_conditional_edges(
-        "anomaly",
+        "skeptic",
         route_after_anomaly,
         {"correlate": "correlate", "advise": "advise"},
     )
@@ -161,7 +189,8 @@ def build_graph(progress_cb: Optional[Callable[[str], None]] = None):
         route_after_predict,
         {"advise": "advise"},
     )
-    builder.add_edge("advise", END)
+    builder.add_edge("advise", "verify")
+    builder.add_edge("verify", END)
     return builder.compile()
 
 

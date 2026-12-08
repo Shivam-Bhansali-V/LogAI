@@ -108,7 +108,7 @@ class LLMClient:
                     fn_args = {}
                 result = tool_executor(fn_name, fn_args)
                 serialized = json.dumps(result, default=str)[:6000]
-                trace.append({"tool": fn_name, "args": fn_args, "output_preview": serialized[:300]})
+                trace.append({"tool": fn_name, "args": fn_args, "output": result, "output_preview": serialized[:300]})
                 messages.append({
                     "role": "tool",
                     "tool_call_id": tc.id,

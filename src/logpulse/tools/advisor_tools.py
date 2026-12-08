@@ -65,7 +65,7 @@ TOOL_SCHEMAS: List[Dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "get_root_cause",
-            "description": "Return ranked candidate root-cause services, earliest onset, and dependency links.",
+            "description": "Return ranked root-cause candidates with evidence line ids, and the learned 'precedes' graph (lift, support).",
             "parameters": {"type": "object", "properties": {}},
         },
     },
@@ -73,12 +73,46 @@ TOOL_SCHEMAS: List[Dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "get_prediction",
-            "description": "Return failure prediction risk score, High/Medium/Low badge, SHAP drivers, TTF estimate, and backtest.",
+            "description": "Return the High/Medium/Low risk score (a score, not a probability), its drivers, time-to-failure band and per-service risk.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "service": {"type": "string", "description": "Optional specific service name to inspect."},
                 },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_precursors",
+            "description": "Return precursor templates that tend to appear before incidents (lift, corrected p-value, lead time).",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_signals",
+            "description": "Return the strongest label-free detection signals (error_rate, rare_template, template_mix, param_outlier, volume) with evidence line ids.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "signal": {"type": "string", "description": "Optional signal name filter."},
+                    "limit": {"type": "integer", "description": "Max rows (default 10)."},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_lines",
+            "description": "Return log records by line id (cite them as L<id>).",
+            "parameters": {
+                "type": "object",
+                "properties": {"line_ids": {"type": "array", "items": {"type": "integer"}, "description": "Up to 20 line ids."}},
+                "required": ["line_ids"],
             },
         },
     },
@@ -100,7 +134,7 @@ TOOL_SCHEMAS: List[Dict[str, Any]] = [
 
 
 def build_tool_executor(cfg: dict) -> Callable[[str, Dict[str, Any]], Any]:
-    """Return a dispatcher binding the 7 Advisor tools to EvidenceStore."""
+    """Return a dispatcher binding the Advisor tools to EvidenceStore."""
     store = EvidenceStore(cfg)
 
     def execute(name: str, args: Dict[str, Any]) -> Any:
@@ -117,7 +151,15 @@ def build_tool_executor(cfg: dict) -> Callable[[str, Dict[str, Any]], Any]:
             return {"incidents": corr.get("incidents", []), "timeline": corr.get("timeline", [])[: int(args.get("limit", 20))]}
         if name == "get_root_cause":
             corr = store.load_json("correlation", {})
-            return {"root_causes": corr.get("root_causes", []), "graph_stats": corr.get("graph_stats", {})}
+            graph = store.load_json("evidence_graph", {})
+            return {"method": corr.get("method"), "root_causes": corr.get("root_causes", [])[:5],
+                    "precedes_edges": graph.get("edges", [])[:15], "graph_stats": corr.get("graph_stats", {})}
+        if name == "get_precursors":
+            return store.load_json("precursors", {"precursors": [], "note": "not available in this run"})
+        if name == "get_signals":
+            return {"signals": store.get_signals(args.get("signal"), limit=int(args.get("limit", 10)))}
+        if name == "get_lines":
+            return {"lines": store.get_lines(list(args.get("line_ids", [])))}
         if name == "get_prediction":
             pred = store.load_json("prediction", {})
             svc = args.get("service")

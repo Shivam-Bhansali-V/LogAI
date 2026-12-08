@@ -8,7 +8,7 @@ from logpulse.state import LogPulseState
 
 def test_mermaid_export_and_conditional_routing():
     mermaid = export_mermaid()
-    for node in ("ingest", "anomaly", "correlate", "predict", "advise"):
+    for node in ("ingest", "doctor", "skeptic", "correlate", "predict", "advise", "verify"):
         assert node in mermaid
 
     assert route_after_anomaly(LogPulseState(has_anomalies=False)) == "advise"
@@ -27,4 +27,8 @@ def test_full_5_agent_langgraph_pipeline_and_advisor(monkeypatch):
     cfg = load_config("hdfs_synthetic", use_dataset_cache=True)
     qa = answer_question("Why is error rate high and what should I do?", cfg=cfg)
     assert qa["fallback_used"] is True
-    assert "LogPulse" in qa["answer"]
+    assert "Risk is" in qa["raw_answer"]
+    v = qa["verification"]
+    assert {"claims", "dropped", "confidence_before", "confidence_after", "verified_answer"} <= set(v)
+    assert v["dropped"] == 0, v["claims"]  # the rule-based answer only states what its tools returned
+    assert cfg["paths"]["verification"].exists()

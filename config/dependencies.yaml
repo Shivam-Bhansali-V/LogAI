@@ -56,6 +56,13 @@ playbooks:
     expected_impact: "Eliminates regression-induced error modes before full outage."
     base_confidence: 0.76
 
+  - id: "PB-06"
+    name: "Investigate Slow Operations"
+    triggers: ["param_outlier", "took", "duration", "latency", "slow", "seconds"]
+    action: "Trace the entities (VMs, blocks, requests) whose durations or sizes are far above normal; check the host, hypervisor and storage they ran on."
+    expected_impact: "Catches failures that never log an error, such as stuck spawns or slow disks, before users notice."
+    base_confidence: 0.8
+
   - id: "PB-05"
     name: "Routine Monitoring & Baseline Watch"
     triggers: ["healthy", "low_risk"]
