@@ -26,7 +26,7 @@ from logpulse.agents.ingestion_agent import run_ingestion_agent
 from logpulse.config import PROJECT_ROOT, load_config
 from logpulse.cyclic import guardrails as G
 from logpulse.cyclic import router as R
-from logpulse.cyclic.agents import commander, forecaster, investigator, memory, sentinel, skeptic
+from logpulse.cyclic.agents import advisor, commander, forecaster, investigator, memory, precursor, sentinel, skeptic
 from logpulse.cyclic.casefile import (
     HYPOTHESIS, REOPENED, REQ_ALTERNATIVE, REQ_REEVALUATE, REQ_SCAN, REQ_SCORE, VERIFIED, Budget, CaseFile, StepTrace,
 )
@@ -96,6 +96,7 @@ def node_reality(case: CaseFile, focus: Dict[str, Any]) -> str:
 AGENTS: Dict[str, Callable[[CaseFile, Dict[str, Any]], str]] = {
     "sentinel": sentinel.run, "investigator": investigator.run, "forecaster": forecaster.run,
     "skeptic": skeptic.run, "commander": commander.run, "reality": node_reality,
+    "precursor": precursor.run, "advisor": advisor.run,
 }
 
 
@@ -153,6 +154,7 @@ def node_human(state: GraphState) -> Dict[str, Any]:
         "confidence": rep.get("overall_confidence"), "summary": rep.get("executive_summary", "")[:1200],
         "recommendations": [f"{r['title']} -> {r['target']}" for r in rep.get("recommendations", [])],
         "rejections_so_far": case.human_rejections,
+        "plain": case.advice.get("sections", []), "risk_level": case.advice.get("risk_level"),
     })
     decision = decision if isinstance(decision, dict) else {"decision": str(decision)}
     verdict = str(decision.get("decision", "approve")).lower()

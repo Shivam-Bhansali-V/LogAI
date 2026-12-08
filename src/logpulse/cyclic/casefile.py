@@ -95,7 +95,7 @@ class Request(BaseModel):
     id: str
     kind: str
     sender: str
-    to: Literal["sentinel", "investigator", "forecaster", "skeptic", "commander"]
+    to: Literal["sentinel", "investigator", "forecaster", "skeptic", "commander", "precursor", "advisor"]
     claim_id: str = ""
     payload: Dict[str, Any] = Field(default_factory=dict)
     status: Literal["open", "done", "dropped"] = "open"
@@ -174,6 +174,10 @@ class CaseFile(BaseModel):
     forecaster_calibration: float = 1.0      # multiplicative shrink after overconfidence
     forecast_scores: List[Dict[str, Any]] = Field(default_factory=list)
     memory_matches: List[Dict[str, Any]] = Field(default_factory=list)
+    precursors: List[Dict[str, Any]] = Field(default_factory=list)   # Precursor Analyst: significant precursor templates
+    precursor_basis: str = ""
+    advice: Dict[str, Any] = Field(default_factory=dict)             # Advisor: verified plain-language brief
+    advice_ready: bool = False
 
     guardrails: List[GuardrailEvent] = Field(default_factory=list)
     trace: List[StepTrace] = Field(default_factory=list)

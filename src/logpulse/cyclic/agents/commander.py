@@ -39,6 +39,8 @@ the forward risk, and the top recommended action. State the overall confidence."
 
 # ---------------------------------------------------------------- appeals (back edge 6)
 def decide_appeals(case: CaseFile, ctx: RunContext) -> str:
+    """Grant only when the appeal brings new error/warning records on the claim's own scope AND the
+    rejection was not for a schedule-driven (periodic) pattern; anything else is denied with the reason."""
     out = []
     for ap in [a for a in case.appeals if a.status == "open"]:
         c = case.claims[ap.claim_id]
@@ -48,15 +50,23 @@ def decide_appeals(case: CaseFile, ctx: RunContext) -> str:
         scope = c.data.get("service", c.scope) if c.kind == ANOMALY else c.scope
         on_scope = rows[scope_mask(rows, c.scope) | (rows[S.COL_COMPONENT].astype(str) == scope)] if not rows.empty else rows
         bad = on_scope[on_scope["severe"] | on_scope["failure"] | on_scope["warning"]] if not on_scope.empty else on_scope
-        if len(bad) >= 1:
+        failed = {ch.name for ch in c.checks if not ch.ok}
+        if len(real) < len(new):
+            ap.status, ap.decision_note = "denied", f"{len(new) - len(real)} cited line(s) do not exist in the log"
+        elif "periodicity" in failed:
+            ap.status, ap.decision_note = "denied", "rejected as a schedule-driven pattern; new records do not change that"
+        elif len(bad) >= 1:
             ap.status, ap.decision_note = "granted", f"{len(bad)} new error/warning record(s) on {scope} were never weighed"
+        else:
+            ap.status, ap.decision_note = "denied", f"new evidence has no error/warning record on {scope} (rare templates alone are not enough)"
+        if ap.status == "granted":
             c.evidence_line_ids = list(dict.fromkeys(c.evidence_line_ids + [int(x) for x in bad[S.COL_LINE_ID]]))
             c.confidence = round(max(0.3, c.confidence * 0.85), 3)
             case.set_status(c.id, VERIFIED, AGENT, f"appeal granted: {ap.decision_note}")
         else:
-            ap.status, ap.decision_note = "denied", "new evidence is not an error/warning record on the claim's scope"
             case.set_status(c.id, REJECTED_FINAL, AGENT, f"appeal denied: {ap.decision_note}")
-        out.append(f"{ap.id} on {c.id}: {ap.status}")
+        case.guard(AGENT, "appeal_review", ap.status == "granted", f"{ap.id} on {c.id}: {ap.decision_note}", c.id)
+        out.append(f"{ap.id} on {c.id}: {ap.status} ({ap.decision_note})")
     return "; ".join(out) or "no open appeal"
 
 
@@ -191,6 +201,7 @@ def write_report(case: CaseFile, ctx: RunContext) -> str:
         "integrity_ok": integrity_ok, "evidence": ctx.evidence_text(cited, 12),
     }
     case.report_ready = True
+    case.advice_ready = False
     return f"report written (confidence {overall}, {check['dropped']} unsupported claim(s) removed, source {res['source']})"
 
 

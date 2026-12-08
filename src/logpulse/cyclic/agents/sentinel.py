@@ -167,10 +167,23 @@ def _revise(case: CaseFile, ctx: RunContext, c: Claim) -> str:
             c.window_end = str(max(we, near["window_start"].max() + step))
             fixes.append(f"widened episode to {c.window_start}..{c.window_end} with weaker neighbouring signal")
     if "evidence" in text or "contradiction" in text:
-        bad = window_lines(ctx, c.window_start, c.window_end, c.scope, n=5, bad_only=True)
-        if bad:
-            c.evidence_line_ids = list(dict.fromkeys(bad + c.evidence_line_ids))[:10]
-            fixes.append(f"re-cited {len(bad)} error/warning records from the window")
+        # re-cite ONLY records on the claim's own scope and inside its window (never fall back to other services)
+        df = ctx.parsed
+        slack = pd.Timedelta(minutes=ctx.minutes)
+        ws, we = pd.Timestamp(c.window_start), pd.Timestamp(c.window_end)
+        win = df[(df[S.COL_TIMESTAMP] >= ws - slack) & (df[S.COL_TIMESTAMP] < we + slack)]
+        on = win[scope_mask(win, c.scope)] if c.scope != "system" else win
+        on_ids = set(on[S.COL_LINE_ID].astype(int))
+        bad = [int(i) for i in on.loc[on["severe"] | on["failure"] | on["warning"], S.COL_LINE_ID].head(5)]
+        sig_on = [int(i) for i in c.data.get("signal_line_ids", []) if int(i) in on_ids]
+        rare = [int(i) for i in on.loc[on["rare"], S.COL_LINE_ID].head(3)]
+        kept = [i for i in c.evidence_line_ids if i in on_ids]
+        new = list(dict.fromkeys(bad + sig_on + rare + kept))[:10]
+        if new and new != c.evidence_line_ids:
+            dropped = len([i for i in c.evidence_line_ids if i not in on_ids])
+            c.evidence_line_ids = new
+            fixes.append(f"re-cited {len(new)} record(s) on {c.scope} inside the window"
+                         + (f", dropped {dropped} off-scope/out-of-window" if dropped else ""))
     if "rhythm" in text or "agreement" in text:
         prof = bad_rate_profile(ctx, c.scope, pd.Timestamp(c.window_start), pd.Timestamp(c.window_end), include_rare=True)
         rar = scope_rarity(ctx, c.scope, float(c.data.get("score", c.confidence)))
@@ -193,20 +206,34 @@ def _revise(case: CaseFile, ctx: RunContext, c: Claim) -> str:
 
 
 def _appeal_check(case: CaseFile, ctx: RunContext, c: Claim) -> str:
+    """Back edge 6: the author files an appeal whenever it has an argument; the Commander judges it.
+
+    Arguments: unweighed error/warning records in the claim's window, or unweighed rare-template records
+    behind a strong signal (score >= 0.8) that passed at least one Skeptic check."""
     c.appeal_considered = True
     if c.appeal_used:
         case.set_status(c.id, REJECTED_FINAL, AGENT, "appeal already used")
         return f"{c.id}: rejection accepted (appeal used)"
-    new_ev = window_lines(ctx, c.window_start, c.window_end, c.scope, exclude=c.evidence_line_ids, n=4, bad_only=True)
-    if len(new_ev) >= 2:
-        c.appeal_used = True
-        ap = Appeal(id=short_id("AP"), claim_id=c.id, author=AGENT, new_evidence=new_ev,
-                    argument=f"{len(new_ev)} error/warning records in the window were not considered")
-        case.appeals.append(ap)
-        case.set_status(c.id, APPEALED, AGENT, ap.argument)
-        return f"{c.id}: appealed with new evidence L{new_ev}"
-    case.set_status(c.id, REJECTED_FINAL, AGENT, "no new evidence to appeal with")
-    return f"{c.id}: rejection accepted (no new evidence)"
+    failed = [ch.name for ch in c.checks if not ch.ok]
+    passed = [ch.name for ch in c.checks if ch.ok]
+    bad_ev = window_lines(ctx, c.window_start, c.window_end, c.scope, exclude=c.evidence_line_ids, n=4, bad_only=True)
+    rare_ev = window_lines(ctx, c.window_start, c.window_end, c.scope, exclude=c.evidence_line_ids + bad_ev, n=3)
+    score = float(c.data.get("score", c.confidence) or 0)
+    if bad_ev:
+        argument = f"{len(bad_ev)} error/warning record(s) in the window were not weighed; contests {', '.join(failed) or 'the rejection'}"
+        new_ev = bad_ev
+    elif rare_ev and score >= 0.8 and passed:
+        argument = (f"strong signal (score {score:.2f}) passed {', '.join(passed)}; {len(rare_ev)} rare record(s) "
+                    f"not weighed; contests {', '.join(failed) or 'the rejection'}")
+        new_ev = rare_ev
+    else:
+        case.set_status(c.id, REJECTED_FINAL, AGENT, "no argument to appeal with")
+        return f"{c.id}: rejection accepted (no argument)"
+    c.appeal_used = True
+    ap = Appeal(id=short_id("AP"), claim_id=c.id, author=AGENT, new_evidence=new_ev, argument=argument)
+    case.appeals.append(ap)
+    case.set_status(c.id, APPEALED, AGENT, argument)
+    return f"{c.id}: appealed to the Commander ({argument})"
 
 
 # ---------------------------------------------------------------- rescan (back edge 2)

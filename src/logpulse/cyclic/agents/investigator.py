@@ -350,7 +350,7 @@ def arbitrate(case: CaseFile, ctx: RunContext, dispute) -> str:
 def appeal_check(case: CaseFile, ctx: RunContext, h: Claim) -> str:
     h.appeal_considered = True
     rescan_lines = [i for i in h.data.get("rescan", {}).get("service_lines", []) if i not in h.evidence_line_ids]
-    if not h.appeal_used and len(rescan_lines) >= 2:
+    if not h.appeal_used and len(rescan_lines) >= 1:
         h.appeal_used = True
         ap = Appeal(id=short_id("AP"), claim_id=h.id, author=AGENT, new_evidence=rescan_lines,
                     argument=f"rescan found {len(rescan_lines)} more {h.scope} error records")

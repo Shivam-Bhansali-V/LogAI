@@ -1,9 +1,9 @@
 "use client";
 
-import Link from "next/link";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ArrowLeft, CheckCircle2, GitBranch, Play, ShieldCheck, ThumbsDown, ThumbsUp, XCircle } from "lucide-react";
+import { CheckCircle2, GitBranch, Play, ShieldCheck, ThumbsDown, ThumbsUp, XCircle } from "lucide-react";
 import { AgentLoopDiagram } from "@/components/AgentLoopDiagram";
+import { AskAdvisor, NarratorPanel } from "@/components/LiveNarration";
 import { cyclicApi, type Claim, type CyclicJob, type CyclicStep, type CyclicSummary, type RunDetail } from "@/lib/cyclic";
 
 const AGENT_COLOR: Record<string, string> = {
@@ -15,6 +15,8 @@ const AGENT_COLOR: Record<string, string> = {
   commander: "#047857",
   reality: "#1D4ED8",
   human: "#0F172A",
+  precursor: "#9333EA",
+  advisor: "#0369A1",
 };
 
 const STATUS_STYLE: Record<string, string> = {
@@ -162,9 +164,8 @@ function ClaimCard({ c }: { c: Claim }) {
   );
 }
 
-export default function CyclicPage() {
+export function CyclicPanel({ datasetId }: { datasetId: string }) {
   const [opts, setOpts] = useState<{ datasets: Array<{ id: string; name: string; available: boolean }>; llm_available: boolean; model: string } | null>(null);
-  const [dataset, setDataset] = useState("openstack_abnormal");
   const [replay, setReplay] = useState("0.6,0.8,1.0");
   const [human, setHuman] = useState("web");
   const [useLlm, setUseLlm] = useState(true);
@@ -188,14 +189,19 @@ export default function CyclicPage() {
 
   useEffect(() => {
     cyclicApi.options().then(setOpts).catch((e) => setErr(`Backend unreachable on :8000 (${e.message})`));
+  }, []);
+
+  useEffect(() => {
+    setDetail(null);
     cyclicApi
       .runs()
       .then((r) => {
-        setRuns(r.runs);
-        if (r.runs[0]) loadRun(r.runs[0].run_id);
+        const mine = r.runs.filter((x) => x.dataset_id === datasetId);
+        setRuns(mine);
+        if (mine[0]) loadRun(mine[0].run_id);
       })
       .catch(() => undefined);
-  }, [loadRun]);
+  }, [datasetId, loadRun]);
 
   async function start() {
     setErr("");
@@ -203,7 +209,7 @@ export default function CyclicPage() {
     stepsRef.current = [];
     setLiveSteps([]);
     try {
-      const res = await cyclicApi.start({ dataset_id: dataset, replay: replay.split(",").map(Number), human, use_llm: useLlm });
+      const res = await cyclicApi.start({ dataset_id: datasetId, replay: replay.split(",").map(Number), human, use_llm: useLlm });
       poll(res.job_id);
     } catch (e) {
       setErr(e instanceof Error ? e.message : "could not start");
@@ -218,7 +224,7 @@ export default function CyclicPage() {
       setJob(st);
       if (st.status === "completed") {
         const r = await cyclicApi.runs();
-        setRuns(r.runs);
+        setRuns(r.runs.filter((x) => x.dataset_id === st.dataset_id));
         await loadRun(st.run_id);
         setJob(null);
         return;
@@ -263,88 +269,69 @@ export default function CyclicPage() {
   const trace = (c?.trace || []).filter((t) => traceFilter === "all" || t.agent === traceFilter);
 
   return (
-    <div className="min-h-screen bg-[#F4F5F7] text-[#0F172A]">
-      <header className="border-b border-[#0F172A] bg-[#0F172A] text-[#F8FAFC]">
-        <div className="mx-auto max-w-[1440px] px-6 py-2.5 flex flex-wrap items-center justify-between gap-4 font-mono-tech text-[11px] uppercase tracking-wider">
-          <Link href="/" className="flex items-center gap-2 hover:text-[#60A5FA]">
-            <ArrowLeft className="w-3.5 h-3.5" /> LOGPULSE CONSOLE
-          </Link>
-          <div className="flex flex-wrap items-center gap-6">
-            <span>ORCHESTRATOR: LANGGRAPH CYCLIC (ROUTER + 6 AGENTS)</span>
-            <span>LLM: {opts?.llm_available ? `GROQ ${opts.model}` : "OFFLINE"}</span>
-            <span>STATE: {job ? job.status.replace("_", " ").toUpperCase() : detail ? "RUN LOADED" : "IDLE"}</span>
-          </div>
+    <div className="space-y-6">
+      <section className="border border-[#0F172A] bg-white px-5 py-4 flex flex-col xl:flex-row xl:items-end justify-between gap-4">
+        <div>
+          <Label>CYCLIC ORCHESTRATION · ROUTER + 8 AGENTS · {opts?.llm_available ? `GROQ ${opts.model}` : "LLM OFFLINE"}</Label>
+          <h2 className="text-2xl font-bold mt-0.5">Self-Correcting Agent Loop</h2>
+          <p className="mt-1 text-sm text-[#475569] max-w-2xl">
+            Runs on the dataset selected above. Agents raise claims, the Skeptic challenges them, authors revise or appeal, the
+            Commander reopens weak ones, the Advisor briefs you and you approve or reject the action.
+          </p>
         </div>
-      </header>
-
-      <section className="border-b border-[#CBD5E1] bg-white">
-        <div className="mx-auto max-w-[1440px] px-6 py-6 flex flex-col xl:flex-row xl:items-end justify-between gap-6">
-          <div>
-            <Label>SELF-CORRECTING MULTI-AGENT INCIDENT INVESTIGATION</Label>
-            <h1 className="font-display text-3xl sm:text-4xl font-bold tracking-tight mt-1">Cyclic Agent Orchestration</h1>
-            <p className="mt-1 text-sm text-[#475569] max-w-2xl">
-              Agents raise claims, the Skeptic challenges them, authors revise, the Commander reopens weak ones and a human approves the action.
-            </p>
-          </div>
-          <div className="flex flex-wrap items-end gap-3">
-            {[
-              {
-                label: "DATASET",
-                value: dataset,
-                set: setDataset,
-                options: (opts?.datasets || [{ id: "openstack_abnormal", name: "OpenStack abnormal", available: true }]).map((d) => [d.id, d.name + (d.available ? "" : " (missing)")]),
-              },
-              { label: "REPLAY", value: replay, set: setReplay, options: [["0.6,0.8,1.0", "60 → 80 → 100 %"], ["0.5,1.0", "50 → 100 %"], ["1.0", "single pass"]] },
-              { label: "HUMAN GATE", value: human, set: setHuman, options: [["web", "You decide (in browser)"], ["reject-once", "Simulated: reject once"], ["approve", "Auto-approve"]] },
-            ].map((f) => (
-              <div key={f.label} className="flex flex-col gap-1">
-                <Label>{f.label}</Label>
-                <select
-                  value={f.value}
-                  disabled={running}
-                  onChange={(e) => f.set(e.target.value)}
-                  className="border border-[#0F172A] bg-[#F8FAFC] px-3 py-2 font-mono-tech text-xs font-semibold outline-none min-w-[180px]"
-                >
-                  {f.options.map(([v, l]) => (
-                    <option key={v} value={v}>
-                      {l}
-                    </option>
-                  ))}
-                </select>
-              </div>
-            ))}
-            <label className="flex items-center gap-2 border border-[#0F172A] bg-[#F8FAFC] px-3 py-2 font-mono-tech text-xs font-semibold">
-              <input type="checkbox" checked={useLlm} disabled={running || !opts?.llm_available} onChange={(e) => setUseLlm(e.target.checked)} />
-              GROQ LLM
-            </label>
-            <button
-              onClick={start}
-              disabled={running}
-              className="inline-flex items-center gap-2 border border-[#0F172A] bg-[#1D4ED8] px-5 py-2 font-mono-tech text-xs font-semibold uppercase tracking-wider text-white hover:bg-[#0F172A] disabled:opacity-50"
-            >
-              <Play className="w-3.5 h-3.5" />
-              {running ? "Agents working…" : "Run agents"}
-            </button>
-            <div className="flex flex-col gap-1">
-              <Label>PAST RUNS</Label>
+        <div className="flex flex-wrap items-end gap-3">
+          {[
+            { label: "REPLAY", value: replay, set: setReplay, options: [["0.6,0.8,1.0", "60 → 80 → 100 %"], ["0.5,1.0", "50 → 100 %"], ["1.0", "single pass"]] },
+            { label: "HUMAN GATE", value: human, set: setHuman, options: [["web", "You decide (in browser)"], ["reject-once", "Simulated: reject once"], ["approve", "Auto-approve"]] },
+          ].map((f) => (
+            <div key={f.label} className="flex flex-col gap-1">
+              <Label>{f.label}</Label>
               <select
-                value={detail?.summary.run_id || ""}
+                value={f.value}
                 disabled={running}
-                onChange={(e) => loadRun(e.target.value)}
-                className="border border-[#0F172A] bg-white px-3 py-2 font-mono-tech text-xs outline-none min-w-[260px]"
+                onChange={(e) => f.set(e.target.value)}
+                className="border border-[#0F172A] bg-[#F8FAFC] px-3 py-2 font-mono-tech text-xs font-semibold outline-none min-w-[180px]"
               >
-                {runs.map((r) => (
-                  <option key={r.run_id} value={r.run_id}>
-                    {r.run_id} · {r.root_cause || "no root cause"} · {r.llm_calls} LLM
+                {f.options.map(([v, l]) => (
+                  <option key={v} value={v}>
+                    {l}
                   </option>
                 ))}
               </select>
             </div>
+          ))}
+          <label className="flex items-center gap-2 border border-[#0F172A] bg-[#F8FAFC] px-3 py-2 font-mono-tech text-xs font-semibold">
+            <input type="checkbox" checked={useLlm} disabled={running || !opts?.llm_available} onChange={(e) => setUseLlm(e.target.checked)} />
+            GROQ LLM
+          </label>
+          <button
+            onClick={start}
+            disabled={running}
+            className="inline-flex items-center gap-2 border border-[#0F172A] bg-[#1D4ED8] px-5 py-2 font-mono-tech text-xs font-semibold uppercase tracking-wider text-white hover:bg-[#0F172A] disabled:opacity-50"
+          >
+            <Play className="w-3.5 h-3.5" />
+            {running ? `Agents working… ${job?.status === "awaiting_approval" ? "(your call)" : ""}` : "Run agents"}
+          </button>
+          <div className="flex flex-col gap-1">
+            <Label>PAST RUNS ({runs.length})</Label>
+            <select
+              value={detail?.summary.run_id || ""}
+              disabled={running || !runs.length}
+              onChange={(e) => loadRun(e.target.value)}
+              className="border border-[#0F172A] bg-white px-3 py-2 font-mono-tech text-xs outline-none min-w-[260px]"
+            >
+              {!runs.length && <option value="">no runs on this dataset yet</option>}
+              {runs.map((r) => (
+                <option key={r.run_id} value={r.run_id}>
+                  {r.run_id.slice(-15)} · {r.root_cause || "no root cause"} · {r.llm_calls} LLM
+                </option>
+              ))}
+            </select>
           </div>
         </div>
       </section>
 
-      <main className="mx-auto max-w-[1440px] px-6 py-7 space-y-6">
+      <div className="space-y-6">
         {err && <div className="border border-[#DC2626] bg-[#FEF2F2] p-3 font-mono-tech text-xs text-[#DC2626]">{err}</div>}
 
         {/* ------------------------------------------------ live run */}
@@ -368,7 +355,20 @@ export default function CyclicPage() {
                   <div className="text-lg font-bold">
                     Root cause: {job.pending_approval.root_cause || "none"} · confidence {job.pending_approval.confidence}
                   </div>
-                  <p className="text-sm text-[#334155] whitespace-pre-line"><Md text={job.pending_approval.summary} /></p>
+                  {job.pending_approval.plain && job.pending_approval.plain.length > 0 && (
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+                      {job.pending_approval.plain.map((p) => (
+                        <div key={p.heading} className="border border-[#BFDBFE] bg-[#EFF6FF] p-3">
+                          <div className="font-mono-tech text-[10px] font-bold uppercase text-[#1D4ED8]">Advisor · {p.heading}</div>
+                          <div className="text-sm mt-1">{p.text}</div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                  <details>
+                    <summary className="cursor-pointer font-mono-tech text-[11px] uppercase text-[#475569]">Commander&apos;s technical summary</summary>
+                    <p className="text-sm text-[#334155] whitespace-pre-line mt-2"><Md text={job.pending_approval.summary} /></p>
+                  </details>
                   <ul className="list-disc pl-5 text-sm">
                     {job.pending_approval.recommendations.map((r) => (
                       <li key={r}>{r}</li>
@@ -390,8 +390,10 @@ export default function CyclicPage() {
                   </div>
                 </section>
               )}
+              <AskAdvisor jobId={job.job_id} llm={Boolean(opts?.llm_available)} />
             </div>
-            <div className="xl:col-span-2">
+            <div className="xl:col-span-2 space-y-6">
+              <NarratorPanel steps={liveSteps} jobId={job.job_id} running llm={Boolean(opts?.llm_available)} />
               <Panel code="FEED" title="Router decisions">
                 <ol className="max-h-[560px] overflow-y-auto space-y-2">
                   {[...liveSteps].reverse().map((s, i) => (
@@ -425,6 +427,11 @@ export default function CyclicPage() {
               <Kpi label="claims raised" value={claims.length} />
               <Kpi label="llm calls" value={`${c.llm_calls}${c.llm_errors.length ? ` (${c.llm_errors.length} err)` : ""}`} />
               <Kpi label="elapsed" value={`${detail.summary.elapsed_s}s`} />
+            </div>
+
+            <div className="grid grid-cols-1 xl:grid-cols-2 gap-6">
+              <NarratorPanel steps={c.trace} runId={detail.summary.run_id} running={false} llm={Boolean(opts?.llm_available)} />
+              <AskAdvisor runId={detail.summary.run_id} llm={Boolean(opts?.llm_available)} />
             </div>
 
             <div className="grid grid-cols-1 xl:grid-cols-5 gap-6">
@@ -469,7 +476,21 @@ export default function CyclicPage() {
                   </span>
                 }
               >
-                <p className="text-sm leading-relaxed whitespace-pre-line"><Md text={c.report.executive_summary} /></p>
+                {c.advice?.sections && c.advice.sections.length > 0 && (
+                  <div className="mb-4 grid grid-cols-1 md:grid-cols-2 gap-2">
+                    {c.advice.sections.map((p) => (
+                      <div key={p.heading} className="border border-[#BFDBFE] bg-[#EFF6FF] p-2.5">
+                        <div className="font-mono-tech text-[10px] font-bold uppercase text-[#1D4ED8]">Advisor · {p.heading}</div>
+                        <div className="text-[13px] mt-0.5">{p.text}</div>
+                      </div>
+                    ))}
+                    <div className="md:col-span-2 font-mono-tech text-[10px] text-[#475569]">
+                      plain-language brief · verifier {c.advice.verified ? "passed" : `removed ${c.advice.removed} sentence(s)`}
+                    </div>
+                  </div>
+                )}
+                <Label>commander&apos;s technical summary</Label>
+                <p className="text-sm leading-relaxed whitespace-pre-line mt-1"><Md text={c.report.executive_summary} /></p>
                 <div className="mt-4 space-y-2">
                   <Label>recommendations</Label>
                   {c.report.recommendations.map((r) => (
@@ -605,6 +626,31 @@ export default function CyclicPage() {
                 </table>
               </Panel>
 
+              <Panel code="P" title="Precursor Analyst · templates that come before trouble">
+                {(c.precursors || []).length === 0 ? (
+                  <p className="text-sm text-[#475569]">
+                    No template passed the significance test (one-sided binomial, Bonferroni-corrected, p &lt; 0.05) against the{" "}
+                    {claims.filter((x) => x.kind === "anomaly" && x.status === "verified").length} verified incident(s). The Forecaster used no precursor term.
+                  </p>
+                ) : (
+                  <table className="w-full text-[12px]">
+                    <thead className="font-mono-tech text-[10px] uppercase text-[#475569]">
+                      <tr><th className="text-left">template</th><th>lift</th><th>hit rate</th><th>lead</th><th>p</th></tr>
+                    </thead>
+                    <tbody>
+                      {c.precursors.map((p) => (
+                        <tr key={p.event_id} className="border-t border-[#E2E8F0]">
+                          <td className="py-1 pr-2">E{p.event_id} · {p.template.slice(0, 70)}</td>
+                          <td className="text-center">{p.lift}</td>
+                          <td className="text-center">{p.hit_rate}</td>
+                          <td className="text-center">{p.median_lead_minutes}m</td>
+                          <td className="text-center">{p.p_value}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                )}
+              </Panel>
               <Panel code="07" title="Self-corrections, forecasts vs reality, disputes">
                 <div className="space-y-4 text-[12px]">
                   <div>
@@ -708,7 +754,7 @@ export default function CyclicPage() {
             <p className="font-mono-tech text-xs text-[#475569]">Pick a dataset and click &quot;Run agents&quot;.</p>
           </div>
         )}
-      </main>
+      </div>
     </div>
   );
 }

@@ -143,3 +143,30 @@ injected failures. Only `evaluation/cyclic_eval.py` reads it, after the run (see
   A per-instance sequence detector would be the next step.
 * With the LLM on, a run takes about 2–3 minutes (about 20 Groq calls); offline it takes about 5 seconds.
 * `MemorySaver` keeps checkpoints in memory only; a persistent checkpointer is needed to resume across processes.
+
+## Additions: agents from the linear pipeline, appeals, accuracy comparison
+
+**Precursor Analyst** (from linear Agent 4). Runs whenever the set of verified anomaly claims changes
+(router step 6b). It reuses `prediction.forecaster.find_precursors` on the visible log only:
+templates that appear before the case's own verified incidents are tested with a one-sided binomial
+test, Bonferroni-corrected (guardrail `precursor_significance`). Significant precursors add a noisy-OR
+term to the Forecaster's risk, and a changed set asks the Forecaster to refresh its forecasts.
+
+**Advisor** (from linear Agent 5). Runs after the Commander's report and before the human gate
+(router step 8). It writes a plain-language brief (what happened, why it matters, what to do next,
+how urgent) from VERIFIED claims only. The plain-code Verifier checks the brief, and unsupported
+sentences are removed and re-checked (guardrail `brief_verification`). The human approval card shows
+this brief.
+
+**Appeals (back edge 6).** Authors used to pre-screen their own appeals, so the Commander never got
+one. Now an author files an appeal whenever it has an argument: unweighed error/warning records in
+the claim's window, or a strong signal (score >= 0.8) that passed at least one check. The Commander
+judges each appeal (guardrail `appeal_review`):
+- Denied if a cited line does not exist.
+- Denied if the rejection was for a schedule-driven (periodic) pattern.
+- Granted only with new error/warning records on the claim's own scope.
+
+**Accuracy comparison** (`python scripts/compare_openstack.py`, web tab 08). This scores the linear
+pipeline and the cyclic runs on the same OpenStack window grid with `evaluation/metrics.score`. It
+reports window, incident and VM-level metrics, the any-error baseline and chance, plus label-free
+quality measures of the orchestration. Labels are read only there, after the runs.

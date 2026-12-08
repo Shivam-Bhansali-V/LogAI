@@ -53,8 +53,13 @@ def test_router_priority_order():
     case.add_claim(_claim("H-1", HYPOTHESIS, "investigator", REOPENED))
     assert R.decide(case)[0] == "investigator"                                             # 5. reopened -> author
     case.claims["H-1"].status = VERIFIED
+    assert R.decide(case)[0] == "precursor"                                                # 6b. incidents changed
+    from logpulse.cyclic.agents import precursor
+    case.precursor_basis = precursor.basis(case)
     assert R.decide(case)[0] == "commander"                                                # nothing open
     case.report_ready = True
+    assert R.decide(case)[0] == "advisor"                                                  # brief before the gate
+    case.advice_ready = True
     assert R.decide(case)[0] == "human"
 
 

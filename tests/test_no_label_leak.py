@@ -14,6 +14,7 @@ FORBIDDEN = re.compile(
 ALLOWED = (
     "src/logpulse/evaluation/",
     "scripts/evaluate.py",
+    "scripts/compare_openstack.py",  # offline accuracy comparison, runs after both pipelines finished
     "src/logpulse/adapters/",       # write labels
     "src/logpulse/parsing/reader.py",
     "src/logpulse/state.py",        # constants

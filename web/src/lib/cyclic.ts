@@ -20,6 +20,8 @@ export interface ApprovalPayload {
   summary: string;
   recommendations: string[];
   rejections_so_far: number;
+  plain?: Array<{ heading: string; text: string }>;
+  risk_level?: string;
 }
 
 export interface CyclicJob {
@@ -79,6 +81,8 @@ export interface CaseFile {
   memory_matches: Array<Record<string, unknown>>;
   human_decisions: Array<{ round: number; decision: string; note: string; root_cause: string | null }>;
   rejected_services: string[];
+  precursors: Array<{ event_id: number; lift: number; hit_rate: number; support: number; p_value: number; median_lead_minutes: number; template: string; services: string[] }>;
+  advice: { sections?: Array<{ heading: string; text: string }>; risk_level?: string; verified?: boolean; removed?: number };
   report: {
     executive_summary: string;
     summary_source: string;
@@ -109,6 +113,7 @@ export interface CaseFile {
 
 export interface CyclicSummary {
   run_id: string;
+  dataset_id: string;
   rounds: number;
   steps_by_agent: Record<string, number>;
   back_edges: Record<string, number>;
@@ -120,6 +125,39 @@ export interface CyclicSummary {
   llm_errors: number;
   evaluation: Record<string, any>; // eslint-disable-line @typescript-eslint/no-explicit-any
   elapsed_s: number;
+}
+
+export interface CompareRow {
+  name: string;
+  kind: "linear" | "cyclic" | "cyclic_raw" | "baseline";
+  flagged_windows: number;
+  window_precision: number;
+  window_recall: number;
+  window_f1: number;
+  incident_recall: number | null;
+  incident_recall_5min: number | null;
+  alarm_precision_5min: number | null;
+  false_alarms_per_day: number;
+  vm_precision: number;
+  vm_recall: number;
+  vm_f1: number;
+  flagged_vms: number;
+  labelled_flagged: number;
+}
+
+export interface CompareResult {
+  dataset: string;
+  evaluated_at: string;
+  window_minutes: number;
+  windows: number;
+  abnormal_windows: number;
+  incidents: number;
+  labelled_vms: number;
+  abnormal_records: number;
+  rows: CompareRow[];
+  chance_at_linear_rate: Record<string, number | null>;
+  quality: Array<Record<string, any> & { run_id: string; llm_calls: number }>; // eslint-disable-line @typescript-eslint/no-explicit-any
+  notes: string[];
 }
 
 export interface RunDetail {
@@ -162,4 +200,41 @@ export const cyclicApi = {
     j<{ ok: boolean }>("/api/cyclic/approve", post({ job_id, decision, note })),
   runs: () => j<{ runs: CyclicSummary[] }>("/api/cyclic/runs"),
   run: (runId: string) => j<RunDetail>(`/api/cyclic/run/${encodeURIComponent(runId)}`),
+  compare: () => j<{ status: string; error: string; result: CompareResult | null }>("/api/cyclic/compare"),
+  runCompare: () => j<{ ok: boolean; status: string }>("/api/cyclic/compare", post({})),
 };
+
+export interface StreamDone {
+  t: "done";
+  tokens: number;
+  source: "llm" | "deterministic" | "none";
+  verified?: boolean;
+  unsupported?: string[];
+  cited?: string[];
+  error?: string;
+}
+
+/** POST and read an NDJSON stream: calls onDelta for each text chunk, resolves with the final "done" event. */
+export async function streamNdjson(path: string, body: unknown, onDelta: (text: string) => void, signal?: AbortSignal): Promise<StreamDone> {
+  const res = await fetch(`${getApiBase()}${path}`, { ...post(body), signal });
+  if (!res.ok || !res.body) throw new Error(`HTTP ${res.status}`);
+  const reader = res.body.getReader();
+  const dec = new TextDecoder();
+  let buf = "";
+  let done: StreamDone = { t: "done", tokens: 0, source: "none" };
+  for (;;) {
+    const { value, done: end } = await reader.read();
+    if (end) break;
+    buf += dec.decode(value, { stream: true });
+    let nl;
+    while ((nl = buf.indexOf("\n")) >= 0) {
+      const line = buf.slice(0, nl).trim();
+      buf = buf.slice(nl + 1);
+      if (!line) continue;
+      const ev = JSON.parse(line);
+      if (ev.t === "delta") onDelta(ev.text);
+      else if (ev.t === "done") done = ev;
+    }
+  }
+  return done;
+}

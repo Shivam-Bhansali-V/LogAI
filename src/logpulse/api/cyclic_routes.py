@@ -147,10 +147,12 @@ def runs():
             s = d / "summary.json"
             if s.exists():
                 try:
-                    items.append(json.loads(s.read_text(encoding="utf-8")))
+                    item = json.loads(s.read_text(encoding="utf-8"))
+                    item.setdefault("dataset_id", item.get("run_id", "").rsplit("-", 2)[0])
+                    items.append(item)
                 except json.JSONDecodeError:
                     continue
-    return {"runs": items[:30]}
+    return {"runs": items[:100]}
 
 
 @router.get("/run/{run_id}")
@@ -168,3 +170,105 @@ def run_detail(run_id: str):
         "report_md": (d / "incident_report.md").read_text(encoding="utf-8") if (d / "incident_report.md").exists() else "",
         "mermaid": (d / "graph.mmd").read_text(encoding="utf-8") if (d / "graph.mmd").exists() else "",
     }
+
+
+# ---------------------------------------------------------------- accuracy comparison (OpenStack)
+COMPARE_DIR = PROJECT_ROOT / "output" / "compare"
+_COMPARE: Dict[str, Any] = {"status": "idle", "error": ""}
+
+
+@router.get("/compare")
+def compare_result():
+    """Latest linear-vs-cyclic accuracy and orchestration-quality report (labels read offline only)."""
+    f = COMPARE_DIR / "openstack_comparison.json"
+    data = json.loads(f.read_text(encoding="utf-8")) if f.exists() else None
+    return {"status": _COMPARE["status"], "error": _COMPARE["error"], "result": data}
+
+
+@router.post("/compare")
+def compare_run():
+    """Re-score: the linear run (re-used if present) against the latest LLM and offline cyclic runs."""
+    if _COMPARE["status"] == "running":
+        return {"ok": False, "status": "running"}
+    _COMPARE.update(status="running", error="")
+
+    def work() -> None:
+        import sys
+
+        sys.path.insert(0, str(PROJECT_ROOT / "scripts"))
+        try:
+            import compare_openstack as cmp  # scripts/compare_openstack.py
+
+            if not (cmp.LINEAR_DIR / "verified.json").exists():
+                with _RUN_LOCK:
+                    cmp.run_linear()
+            from logpulse.evaluation.compare import compare
+
+            compare(cmp.LINEAR_DIR, cmp.latest_cyclic(2), cmp.LABELS, COMPARE_DIR)
+            _COMPARE["status"] = "done"
+        except Exception as exc:  # report, do not crash the API
+            _COMPARE.update(status="failed", error=f"{type(exc).__name__}: {exc}")
+
+    threading.Thread(target=work, daemon=True).start()
+    return {"ok": True, "status": "running"}
+
+
+# ---------------------------------------------------------------- live narration + Advisor Q&A (streamed)
+from fastapi.responses import StreamingResponse  # noqa: E402
+
+from logpulse.cyclic import narrator  # noqa: E402
+
+
+class NarrateRequest(BaseModel):
+    job_id: str = ""
+    run_id: str = ""
+    from_step: int = 0
+    to_step: int = 10_000
+
+
+class AskRequest(BaseModel):
+    question: str
+    job_id: str = ""
+    run_id: str = ""
+    history: List[Dict[str, str]] = []
+
+
+def _case_of(run_id: str) -> Optional[Dict[str, Any]]:
+    if not run_id:
+        return None
+    d = (RUNS_DIR / run_id).resolve()
+    if d.parent != RUNS_DIR.resolve() or not (d / "case_file.json").exists():
+        return None
+    return json.loads((d / "case_file.json").read_text(encoding="utf-8"))
+
+
+def _steps_of(req_job: str, run_id: str) -> tuple[list, Optional[dict], str]:
+    with _LOCK:
+        job = _JOBS.get(req_job) if req_job else None
+        if job:
+            return list(job["steps"]), job.get("pending_approval"), job["run_id"]
+    case = _case_of(run_id)
+    return ([t for t in case.get("trace", [])] if case else []), None, run_id
+
+
+NDJSON = "application/x-ndjson"
+
+
+@router.post("/narrate")
+def narrate(req: NarrateRequest):
+    """Stream a commentary on router steps [from_step, to_step): why each agent ran and what happened.
+    Uses the LLM (tokens) only because the page asked; the page calls this only while live narration is on."""
+    steps, _, _ = _steps_of(req.job_id, req.run_id)
+    batch = [s for s in steps if req.from_step <= int(s.get("step", 0)) < req.to_step]
+    return StreamingResponse(narrator.narrate(batch), media_type=NDJSON)
+
+
+@router.post("/ask")
+def ask(req: AskRequest):
+    """Ask the Advisor about a live (job_id) or finished (run_id) run; answer is streamed, then verified."""
+    if not req.question.strip():
+        raise HTTPException(400, "empty question")
+    steps, pending, run_id = _steps_of(req.job_id, req.run_id)
+    case = None if (req.job_id and req.job_id in _JOBS and _JOBS[req.job_id]["status"] != "completed") else _case_of(run_id)
+    record = narrator.run_record(case, steps, pending)
+    return StreamingResponse(narrator.ask(req.question, record, req.history), media_type=NDJSON)

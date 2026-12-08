@@ -70,6 +70,11 @@ def _md(case: CaseFile, ev: Dict[str, Any]) -> str:
     L += [f"| {k} | {v} |" for k, v in back_edges(case).items()]
     if case.disputes:
         L += ["", "### Disputes", ""] + [f"- {d.id} on {d.scope}: " + " → ".join(d.notes) for d in case.disputes]
+    if case.advice.get("sections"):
+        L += ["", "### Advisor brief (plain language, verified)", ""] + [f"- **{s['heading']}:** {s['text']}" for s in case.advice["sections"]]
+    if case.precursors:
+        L += ["", "### Precursor templates (Bonferroni p<0.05)", ""] + [
+            f"- E{p['event_id']} lift {p['lift']}, hit rate {p['hit_rate']}, lead ~{p['median_lead_minutes']} min: {p['template'][:100]}" for p in case.precursors]
     if case.appeals:
         L += ["", "### Appeals", ""] + [f"- {a.id} on {a.claim_id}: {a.argument} → **{a.status}** ({a.decision_note})" for a in case.appeals]
     g = defaultdict(lambda: [0, 0])
@@ -108,7 +113,7 @@ def write_outputs(case: CaseFile, out: Path, app=None) -> None:
         (out / "graph.mmd").write_text(app.get_graph().draw_mermaid(), encoding="utf-8")
     stats = Counter(t.agent for t in case.trace)
     (out / "summary.json").write_text(json.dumps({
-        "run_id": case.run_id, "rounds": case.round, "steps_by_agent": stats, "back_edges": back_edges(case),
+        "run_id": case.run_id, "dataset_id": case.dataset_id, "rounds": case.round, "steps_by_agent": stats, "back_edges": back_edges(case),
         "overall_confidence": case.report.get("overall_confidence"), "root_cause": (case.report.get("root_cause") or {}).get("service"),
         "low_confidence": case.low_confidence, "stop_reason": case.stop_reason, "llm_calls": case.llm_calls,
         "llm_errors": len(case.llm_errors), "evaluation": {k: v for k, v in ev.items() if k != "labelled_vms"},

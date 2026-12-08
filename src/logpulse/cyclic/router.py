@@ -8,8 +8,9 @@ Priority (first match wins):
   4. challenged claims -> their author
   5. reopened claims -> their author
   6. rejected claims not yet considered for appeal -> their author; open appeals -> Commander
+  6b. verified incidents changed -> Precursor Analyst (precursor templates for the Forecaster)
   7. replay windows left -> Reality (new log window arrives)
-  8. nothing open -> Commander; report ready -> human approval
+  8. nothing open -> Commander; report ready -> Advisor (plain-language brief) -> human approval
 No agent ever hands control to another agent directly: every step returns here.
 """
 
@@ -17,6 +18,7 @@ from __future__ import annotations
 
 from typing import Any, Dict, Tuple
 
+from logpulse.cyclic.agents import precursor
 from logpulse.cyclic.casefile import (
     APPEALED, CHALLENGED, NEEDS_SKEPTIC, REJECTED, REOPENED, CaseFile,
 )
@@ -77,6 +79,10 @@ def decide(case: CaseFile) -> Tuple[str, Dict[str, Any], str]:
     if any(a.status == "open" for a in case.appeals) or any(c.status == APPEALED for c in case.claims.values()):
         return "commander", {"type": "appeals"}, "appeal(s) waiting for the Commander"
 
+    # 6b. precursors: verified incidents changed since the last analysis
+    if precursor.due(case):
+        return "precursor", {"type": "precursors"}, "verified incidents changed: look for precursor templates"
+
     # 7. reality: a new log window arrives (replay)
     if case.replay_index < len(case.replay_cutoffs) - 1:
         return "reality", {"type": "replay"}, "nothing open; next replay window arrives"
@@ -84,4 +90,6 @@ def decide(case: CaseFile) -> Tuple[str, Dict[str, Any], str]:
     # 8. Commander / human
     if not case.report_ready:
         return "commander", {"type": "final"}, "nothing open: Commander reviews and reports"
-    return "human", {"type": "approval"}, "report ready: human approval"
+    if not case.advice_ready:
+        return "advisor", {"type": "brief"}, "report ready: Advisor writes the plain-language brief"
+    return "human", {"type": "approval"}, "report and brief ready: human approval"

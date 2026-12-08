@@ -22,6 +22,7 @@ from logpulse.cyclic.casefile import (
     REQ_RECALIBRATE, REQ_SCORE, REQ_TEST_PREDICTION, SUPERSEDED, TERMINAL, VERIFIED, Appeal, CaseFile, Claim, Dispute,
     short_id,
 )
+from logpulse.cyclic.agents.precursor import precursor_term
 from logpulse.cyclic.context import RunContext
 
 AGENT = "forecaster"
@@ -34,7 +35,7 @@ def _level(risk: float) -> str:
     return "High" if risk >= 0.65 else "Medium" if risk >= 0.35 else "Low"
 
 
-def _risk(ctx: RunContext, service: str, until: pd.Timestamp, lookback: int) -> Dict[str, Any]:
+def _risk(ctx: RunContext, service: str, until: pd.Timestamp, lookback: int, case: CaseFile | None = None) -> Dict[str, Any]:
     span = pd.Timedelta(minutes=ctx.minutes * lookback)
     start = until - span
     prof = bad_rate_profile(ctx, service, start, until + pd.Timedelta(seconds=1))
@@ -55,9 +56,10 @@ def _risk(ctx: RunContext, service: str, until: pd.Timestamp, lookback: int) -> 
     second = int(((bad[S.COL_TIMESTAMP] > mid) & (bad[S.COL_TIMESTAMP] <= until)).sum())
     trend = float(np.clip((second - first) / max(1, first + second), 0, 1))
     rate_term = float(np.clip((prof["ratio"] - 1.0) / 4.0, 0, 1))
-    risk = 1.0 - (1.0 - 0.6 * anom) * (1.0 - 0.5 * rate_term) * (1.0 - 0.3 * trend)
+    pre = precursor_term(case, ctx, service, until, 2) if case is not None else {"precursor": 0.0, "precursor_events": []}
+    risk = 1.0 - (1.0 - 0.6 * anom) * (1.0 - 0.5 * rate_term) * (1.0 - 0.3 * trend) * (1.0 - 0.4 * pre["precursor"])
     return {"risk_score": round(float(risk), 4), "anomaly_strength": round(anom, 3), "bad_recent": prof["inside"],
-            "bad_expected": prof["expected"], "rate_ratio": prof["ratio"], "trend": round(trend, 3)}
+            "bad_expected": prof["expected"], "rate_ratio": prof["ratio"], "trend": round(trend, 3), **pre}
 
 
 def _services(ctx: RunContext, until: pd.Timestamp, case: CaseFile) -> List[str]:
@@ -73,22 +75,26 @@ def _services(ctx: RunContext, until: pd.Timestamp, case: CaseFile) -> List[str]
     return list(dict.fromkeys(s for s in svcs if s and s != "system"))
 
 
-def forecast(case: CaseFile, ctx: RunContext, horizon: int = HORIZON_WINDOWS) -> str:
+def forecast(case: CaseFile, ctx: RunContext, horizon: int = HORIZON_WINDOWS, refresh: bool = False) -> str:
     until = pd.Timestamp(case.visible_until) if case.visible_until else ctx.parsed[S.COL_TIMESTAMP].max()
     issued = str(until)
     active = {(c.scope, c.data.get("issued_at")) for c in case.by_kind(FORECAST) if c.status not in TERMINAL - {VERIFIED}}
     scored = []
     for svc in _services(ctx, until, case):
-        r = _risk(ctx, svc, until, LOOKBACK_WINDOWS)
+        r = _risk(ctx, svc, until, LOOKBACK_WINDOWS, case)
         scored.append((svc, r))
     scored.sort(key=lambda x: -x[1]["risk_score"])
     anomaly_svcs = {a.data.get("service", a.scope) for a in case.by_kind(ANOMALY)}
     chosen = scored[:TOP_SERVICES] + [x for x in scored[TOP_SERVICES:] if x[0] in anomaly_svcs]
     made = []
     for svc, r in chosen:
-        if (svc, issued) in active:
-            continue
         p = float(np.clip(r["risk_score"] * case.forecaster_calibration, 0.05, 0.95))
+        if (svc, issued) in active:
+            old = next((c for c in case.by_kind(FORECAST) if c.scope == svc and c.data.get("issued_at") == issued
+                        and c.status not in TERMINAL - {VERIFIED}), None)
+            if not refresh or old is None or abs(old.confidence - p) < 0.05:
+                continue
+            case.set_status(old.id, SUPERSEDED, AGENT, f"refreshed with precursors: p {old.confidence} -> {round(p, 3)}")
         H = horizon * ctx.minutes
         c = Claim(
             id=short_id("F"), kind=FORECAST, author=AGENT, scope=svc, window_start=issued,
@@ -250,7 +256,7 @@ def run(case: CaseFile, focus: Dict[str, Any]) -> str:
         req = next(r for r in case.requests if r.id == focus["request_id"])
         req.status = "done"
         if req.kind == REQ_FORECAST:
-            req.result = forecast(case, ctx)
+            req.result = forecast(case, ctx, refresh=bool(req.payload.get("refresh")))
         elif req.kind == REQ_TEST_PREDICTION:
             h = case.claims.get(req.claim_id)
             req.result = test_prediction(case, ctx, h) if h and h.kind == HYPOTHESIS else "no hypothesis"

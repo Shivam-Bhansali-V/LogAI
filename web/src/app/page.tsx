@@ -1,9 +1,10 @@
 "use client";
 
-import Link from "next/link";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Activity, AlertTriangle, CheckCircle2, Play, Server, Upload } from "lucide-react";
 import { AdvisorPanel } from "@/components/AdvisorPanel";
+import { ComparisonPanel } from "@/components/ComparisonPanel";
+import { CyclicPanel } from "@/components/CyclicPanel";
 import { EvidenceGraph } from "@/components/EvidenceGraph";
 import { RiskBadge } from "@/components/RiskBadge";
 import { TelemetryChart } from "@/components/TelemetryChart";
@@ -18,7 +19,7 @@ import {
   type TimelinePoint,
 } from "@/lib/api";
 
-type TabId = "overview" | "timeline" | "anomalies" | "root_cause" | "prediction" | "advisor";
+type TabId = "overview" | "timeline" | "anomalies" | "root_cause" | "prediction" | "advisor" | "cyclic" | "accuracy";
 
 const TABS: Array<{ id: TabId; code: string; label: string }> = [
   { id: "overview", code: "01", label: "System Overview" },
@@ -27,6 +28,8 @@ const TABS: Array<{ id: TabId; code: string; label: string }> = [
   { id: "root_cause", code: "04", label: "Root Cause Graph" },
   { id: "prediction", code: "05", label: "Failure Forecast" },
   { id: "advisor", code: "06", label: "Advisor Console" },
+  { id: "cyclic", code: "07", label: "Cyclic Agent Loop" },
+  { id: "accuracy", code: "08", label: "Accuracy & Quality" },
 ];
 
 const PIPELINE_STAGES = ["ingest", "anomaly", "correlate", "predict", "advise"];
@@ -188,7 +191,7 @@ export default function LogPulseConsole() {
             <span>LOGPULSE // PREDICTIVE INCIDENT INTELLIGENCE SYSTEM</span>
           </div>
           <div className="flex flex-wrap items-center gap-6">
-            <span>ORCHESTRATOR: LANGGRAPH (5 AGENTS)</span>
+            <span>ORCHESTRATOR: LANGGRAPH LINEAR (5) + CYCLIC (ROUTER + 8)</span>
             <span>LLM: GROQ TOOL-CALLING</span>
             <span>ADAPTER: {(activeMeta?.adapter || "AUTO").toUpperCase()}</span>
             <span>
@@ -290,13 +293,6 @@ export default function LogPulseConsole() {
                 </button>
               );
             })}
-            <Link
-              href="/cyclic"
-              className="flex items-center gap-2 border-r border-[#CBD5E1] px-5 py-3 font-mono-tech text-xs font-semibold tracking-wider whitespace-nowrap bg-[#1D4ED8] text-white hover:bg-[#0F172A]"
-            >
-              <span className="text-[#BFDBFE]">07</span>
-              <span>CYCLIC AGENT LOOP →</span>
-            </Link>
           </div>
         </nav>
       </section>
@@ -318,8 +314,13 @@ export default function LogPulseConsole() {
           </div>
         )}
 
-        {/* Live 5-Agent Progress Tracker */}
-        {runningJob ? (
+        {/* Cyclic tab runs its own ingest, so it does not need the linear pipeline's cache */}
+        {activeTab === "cyclic" ? (
+          <CyclicPanel datasetId={activeDataset} />
+        ) : activeTab === "accuracy" ? (
+          <ComparisonPanel />
+        ) : /* Live 5-Agent Progress Tracker */
+        runningJob ? (
           <div className="border border-[#0F172A] bg-[#FFFFFF] p-8 space-y-6">
             <div className="flex items-center justify-between border-b border-[#CBD5E1] pb-4">
               <div>
