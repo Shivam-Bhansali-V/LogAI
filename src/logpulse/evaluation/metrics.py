@@ -1,126 +1,108 @@
-"""Validation metrics for Doctor and Skeptic against ground-truth labels (when available)."""
+"""Scoring of a window flag vector against labelled incidents (offline only).
+
+Definitions (docs/EVALUATION.md):
+  window P/R/F1   flagged windows vs windows that contain an abnormal record
+  incident recall an incident is caught if a flagged window overlaps [start - horizon, end]
+  alarms          flagged windows closer than `gap` merge into one alarm; alarm time =
+                  END of its first (trigger) window
+  early warning   an eligible alarm (no incident in progress, none started within
+                  clean_before before it) followed by an incident start within horizon
+Warm-up: the first `warmup` fraction of windows is excluded (flags and incident starts).
+"""
 
 from __future__ import annotations
 
-import json
-
+import numpy as np
 import pandas as pd
 
-from logpulse.config import load_config
-from logpulse.logger import get_logger
-from logpulse.detection.doctor import compute_baseline_windows
-
-log = get_logger("metrics")
-
-INCIDENT_GAP_MINUTES = 60
+LEAD_BUCKETS = [(0, 15), (15, 30), (30, 60), (60, 120)]
 
 
-def group_incidents(has_alert: pd.Series, gap_minutes: int = INCIDENT_GAP_MINUTES):
-    times = has_alert[has_alert].index
-    if len(times) == 0:
-        return []
-    gap = pd.Timedelta(minutes=gap_minutes)
-    incidents = []
-    start = prev = times[0]
-    for t in times[1:]:
-        if t - prev > gap:
-            incidents.append((start, prev))
-            start = t
-        prev = t
-    incidents.append((start, prev))
-    return incidents
+def window_truth(grid: pd.DatetimeIndex, truth: pd.DataFrame, minutes: int) -> np.ndarray:
+    w = truth.loc[truth["abnormal"], "timestamp"].dt.floor(f"{minutes}min")
+    return np.asarray(grid.isin(w.unique()))
 
 
-def flagged_mask(findings: list[dict], index, minutes: int) -> pd.Series:
-    mask = pd.Series(False, index=index)
-    for f in findings:
-        s, e = pd.Timestamp(f["window_start"]), pd.Timestamp(f["window_end"])
-        mask.loc[s : e - pd.Timedelta(minutes=minutes)] = True
-    return mask
+def make_alarms(grid: pd.DatetimeIndex, flags: np.ndarray, minutes: int, gap: pd.Timedelta) -> list[dict]:
+    step = pd.Timedelta(minutes=minutes)
+    alarms: list[dict] = []
+    for ws in grid[flags]:
+        if alarms and ws - alarms[-1]["last"] <= gap:
+            alarms[-1]["last"] = ws
+        else:
+            alarms.append({"first": ws, "last": ws, "time": ws + step})
+    for a in alarms:
+        a["end"] = a["last"] + step
+    return alarms
 
 
-def evaluate(name: str, findings: list[dict], feat: pd.DataFrame, minutes: int, warmup: int, incidents: list) -> dict:
-    gt = feat["gt_has_alert"]
-    mask = flagged_mask(findings, feat.index, minutes)
-    after = feat.index[warmup:] if len(feat) > warmup + 2 else feat.index
+def score(grid: pd.DatetimeIndex, flags: np.ndarray, wtruth: np.ndarray, incidents: list[dict], minutes: int,
+          horizon: pd.Timedelta, gap: pd.Timedelta, clean_before: pd.Timedelta, warmup: float = 0.1) -> dict:
+    flags = np.asarray(flags, dtype=bool).copy()
+    n = len(grid)
+    w0 = int(n * warmup)
+    flags[:w0] = False
+    warm_end = grid[w0] if n else None
+    step = pd.Timedelta(minutes=minutes)
+    incs = [i for i in incidents if warm_end is None or i["start"] >= warm_end]
 
-    tp = int((mask & gt)[after].sum())
-    flagged = int(mask[after].sum())
-    gt_total = int(gt[after].sum())
+    live = np.arange(n) >= w0
+    tp = int((flags & wtruth & live).sum())
+    fp = int((flags & ~wtruth & live).sum())
+    fn = int((~flags & wtruth & live).sum())
+    prec = tp / (tp + fp) if tp + fp else 0.0
+    rec = tp / (tp + fn) if tp + fn else 0.0
 
-    prec = round(tp / flagged, 3) if flagged else 0.0
-    rec = round(tp / gt_total, 3) if gt_total else 0.0
-    f1 = round(2 * prec * rec / (prec + rec), 3) if (prec + rec) else 0.0
+    fl_start = grid[flags]
+    fl_end = fl_start + step
+    caught = sum(bool(((fl_end > i["start"] - horizon) & (fl_start <= i["end"])).any()) for i in incs)
 
-    real = 0
-    for f in findings:
-        s, e = pd.Timestamp(f["window_start"]), pd.Timestamp(f["window_end"])
-        real += int(gt.loc[s : e - pd.Timedelta(minutes=minutes)].any())
-
-    hit = sum(int(mask.loc[s:e].any()) for s, e in incidents)
-
+    alarms = make_alarms(grid, flags, minutes, gap)
+    hits, early_incs, leads, eligible = 0, set(), [], 0
+    for a in alarms:
+        t = a["time"]
+        if any(a["end"] > i["start"] - horizon and a["first"] <= i["end"] for i in incidents):
+            hits += 1
+        in_progress = any(i["start"] <= t <= i["end"] for i in incidents)
+        recent = any(t - clean_before <= i["start"] < t for i in incidents)
+        if in_progress or recent:
+            continue
+        eligible += 1
+        nxt = [i for i in incs if t < i["start"] <= t + horizon]
+        if nxt:
+            first = min(nxt, key=lambda i: i["start"])
+            early_incs.add(first["start"])
+            leads.append((first["start"] - t).total_seconds() / 60)
+    days = max(1e-9, (grid[-1] + step - warm_end).total_seconds() / 86400) if n else 1.0
     return {
-        "name": name,
-        "episodes": len(findings),
-        "false_episodes": len(findings) - real,
-        "episode_precision": round(real / len(findings), 3) if findings else 0.0,
-        "window_precision": prec,
-        "window_recall": rec,
-        "window_f1": f1,
-        "incident_recall": round(hit / len(incidents), 3) if incidents else 0.0,
+        "flagged_windows": int(flags.sum()),
+        "window_precision": round(prec, 4),
+        "window_recall": round(rec, 4),
+        "window_f1": round(2 * prec * rec / (prec + rec), 4) if prec + rec else 0.0,
+        "incidents": len(incs),
+        "incident_recall": round(caught / len(incs), 4) if incs else None,
+        "alarms": len(alarms),
+        "alarm_precision": round(hits / len(alarms), 4) if alarms else 0.0,
+        "false_alarms_per_day": round((len(alarms) - hits) / days, 3),
+        "eligible_alarms": eligible,
+        "early_warnings": len(leads),
+        "early_recall": round(len(early_incs) / len(incs), 4) if incs else None,
+        "median_lead_minutes": round(float(np.median(leads)), 1) if leads else None,
+        "lead_buckets": {f"{lo}-{hi}": sum(lo <= x < hi for x in leads) for lo, hi in LEAD_BUCKETS},
     }
 
 
-def run_validation(cfg: dict | None = None) -> dict:
-    cfg = cfg or load_config()
-    with open(cfg["paths"]["verified"], "r", encoding="utf-8") as f:
-        findings = json.load(f)["findings"]
-    feat = pd.read_parquet(cfg["paths"]["features"]).set_index("window")
-    minutes = max(1, int(round((feat.index[1] - feat.index[0]).total_seconds() / 60.0))) if len(feat) >= 2 else cfg["features"]["window_minutes"]
-    warmup = compute_baseline_windows(len(feat), minutes)
-    if len(feat) <= warmup + 2:
-        warmup = 0
+def chance(grid, flags, wtruth, incidents, minutes, horizon, gap, clean_before, rolls: int = 10, seed: int = 0) -> dict:
+    """Circular shifts of the detector's own flags: same alarm count and shape, random timing."""
+    n = len(grid)
+    if n < 10:
+        return {"rolls": 0}
+    offs = np.random.default_rng(seed).integers(int(0.1 * n), int(0.9 * n), size=rolls)
+    rows = [score(grid, np.roll(flags, int(k)), wtruth, incidents, minutes, horizon, gap, clean_before) for k in offs]
 
-    has_gt = bool(feat["gt_has_alert"].any())
-    if not has_gt:
-        confirmed = sum(1 for f in findings if f["verdict"] == "confirmed")
-        result = {
-            "labeled": False,
-            "real_incidents": 0,
-            "alert_windows": 0,
-            "rows": [],
-            "false_alarm_reduction": 0.0,
-            "lines_per_confirmed_anomaly": int(feat["n_lines"].sum() / confirmed) if confirmed else int(feat["n_lines"].sum()),
-            "agent": "validation",
-        }
-        with open(cfg["paths"]["validation"], "w", encoding="utf-8") as f:
-            json.dump(result, f, indent=2)
-        return result
+    def mean(key: str) -> float:
+        return round(float(np.mean([r[key] or 0.0 for r in rows])), 4)
 
-    incidents = group_incidents(feat["gt_has_alert"].iloc[warmup:])
-    sets = [
-        ("Doctor (all flagged)", findings),
-        ("Skeptic: confirmed + downgraded", [f for f in findings if f["verdict"] in ("confirmed", "downgraded")]),
-        ("Skeptic: confirmed only", [f for f in findings if f["verdict"] == "confirmed"]),
-    ]
-    rows = [evaluate(n, s, feat, minutes, warmup, incidents) for n, s in sets]
-
-    doctor_false, confirmed_false = rows[0]["false_episodes"], rows[2]["false_episodes"]
-    confirmed = rows[2]["episodes"]
-    result = {
-        "labeled": True,
-        "real_incidents": len(incidents),
-        "alert_windows": int(feat["gt_has_alert"].iloc[warmup:].sum()),
-        "rows": rows,
-        "false_alarm_reduction": round((doctor_false - confirmed_false) / doctor_false, 3) if doctor_false else 0.0,
-        "lines_per_confirmed_anomaly": int(feat["n_lines"].sum() / confirmed) if confirmed else 0,
-        "agent": "validation",
-    }
-    with open(cfg["paths"]["validation"], "w", encoding="utf-8") as f:
-        json.dump(result, f, indent=2)
-    log.info(f"Validation: {rows}")
-    return result
-
-
-if __name__ == "__main__":
-    run_validation()
+    return {"rolls": rolls, "offsets": [int(k) for k in offs], "window_precision": mean("window_precision"),
+            "incident_recall": mean("incident_recall"), "early_recall": mean("early_recall"),
+            "alarm_precision": mean("alarm_precision")}
