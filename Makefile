@@ -1,4 +1,4 @@
-.PHONY: install-datasets cache test smoke pipeline analyze evaluate api dashboard web docker-build docker-serve docker-analyze
+.PHONY: install-datasets cache test smoke pipeline analyze evaluate api dashboard web
 
 install-datasets:
 	python scripts/install_datasets.py
@@ -29,12 +29,3 @@ dashboard:
 
 web:
 	cd web && npm run dev
-
-docker-build:
-	docker build -t logai:latest .
-
-docker-serve:
-	docker run --rm -p 8000:8000 -p 8501:8501 -v "$(CURDIR)/input:/data/input" -v "$(CURDIR)/output:/data/output" logai:latest serve
-
-docker-analyze:
-	docker run --rm -v "$(CURDIR)/input:/data/input" -v "$(CURDIR)/output:/data/output" logai:latest analyze

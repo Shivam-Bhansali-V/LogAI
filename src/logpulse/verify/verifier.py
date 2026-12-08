@@ -23,6 +23,7 @@ import pandas as pd
 import pyarrow.parquet as pq
 
 from logpulse import state as S
+from logpulse.runmeta import window_minutes
 
 LINE_RE = re.compile(r"\b(?:L|line(?:_id)?\s*#?\s*)(\d+)\b", re.IGNORECASE)
 TEMPLATE_RE = re.compile(r"\b(?:E|event\s*(?:id\s*)?#?|template\s*(?:id\s*)?#?)(\d+)\b", re.IGNORECASE)
@@ -53,8 +54,9 @@ def _number_ok(text: str, pct: str, pool: list[float]) -> bool:
 
 def _run_facts(cfg: dict) -> dict[str, Any]:
     df = pq.read_table(cfg["paths"]["parsed"], columns=[S.COL_TIMESTAMP, S.COL_COMPONENT]).to_pandas()
+    # window bounds may end up to one window after the last record
     facts = {"components": set(df[S.COL_COMPONENT].astype(str)), "t_min": df[S.COL_TIMESTAMP].min(),
-             "t_max": df[S.COL_TIMESTAMP].max()}
+             "t_max": df[S.COL_TIMESTAMP].max() + pd.Timedelta(minutes=window_minutes(cfg))}
     del df
     ids: set[int] = set()
     tpath = Path(cfg["paths"]["templates"])

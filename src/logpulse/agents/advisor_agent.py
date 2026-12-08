@@ -20,13 +20,78 @@ from logpulse.tools.advisor_tools import TOOL_SCHEMAS, build_tool_executor
 
 log = get_logger("advisor")
 
-SYSTEM_PROMPT = """You are LogAI Advisor, a senior SRE reading the results of an automated log analysis.
+SYSTEM_PROMPT = """You are LogAI Advisor. You explain an automated log analysis to someone who is not an expert.
 Use the tools. Ground every statement in tool outputs and cite log records as L<line_id>.
 Never invent line ids, numbers, services or timestamps: a plain-code Verifier drops any sentence
 it cannot back up. The risk score is a score, not a probability. If evidence is thin, say so.
-Answer in three short parts: what is happening (with cited lines), likely root cause and risk,
-and what to do next.
+Write in plain, short sentences with no jargon (say "slower than usual", not "param_outlier z-score").
+Answer in four short parts, each starting with its heading:
+What happened: when, where, and the log lines that show it.
+Why it matters: what a user or the business would notice if it continues.
+What to do next: the one or two most useful actions, in order.
+How urgent: High, Medium or Low, and what that means in practice.
 """
+
+# Plain-language meaning of each anomaly type, for readers who are not SREs.
+PLAIN_WHAT = {
+    "error_spike": "far more errors than usual",
+    "param_outlier": "operations that took much longer (or were much bigger) than usual",
+    "rare_template": "messages the system almost never prints",
+    "template_mix": "an unusual mix of activity",
+    "volume_shift": "a sudden jump or drop in how much the system logs",
+}
+PLAIN_WHY = {
+    "error_spike": "If it continues, requests will keep failing and users will see errors.",
+    "param_outlier": "Something is slow or stuck. Failures like this often show no error at all until users complain.",
+    "rare_template": "New or rare messages are often the first sign of a new kind of failure.",
+    "template_mix": "The system is behaving differently from its normal routine, which often comes before a failure.",
+    "volume_shift": "A sudden change in activity can mean overload, or a part of the system that went quiet.",
+}
+PLAIN_URGENCY = {
+    "High": "High: act now. The pattern looks like an incident in progress or about to start.",
+    "Medium": "Medium: look at it today. Something is unusual but not yet clearly failing.",
+    "Low": "Low: nothing needs action now. Keep watching.",
+}
+
+
+def plain_explanation(top_findings: List[dict], root_causes: List[dict], pred: dict, recs: List[dict]) -> List[Dict[str, str]]:
+    """What happened / why it matters / what to do next / how urgent, in plain sentences with cited lines.
+
+    Only uses values that are already in the findings, root causes, prediction and playbooks, so the
+    Verifier can back every claim.
+    """
+    level = pred.get("overall_risk_level", "Low")
+    if not top_findings:
+        return [
+            {"heading": "What happened", "text": "Nothing unusual was confirmed in this log."},
+            {"heading": "Why it matters", "text": "The system looks like it is running normally."},
+            {"heading": "What to do next", "text": recs[0]["action"] if recs else "Keep monitoring."},
+            {"heading": "How urgent", "text": PLAIN_URGENCY.get(level, PLAIN_URGENCY["Low"])},
+        ]
+    f0 = top_findings[0]
+    kind = f0.get("type") or "error_spike"
+    lines = ", ".join(f"L{i}" for i in f0.get("evidence_line_ids", [])[:3])
+    where = f0["scope"] if f0.get("scope") and f0["scope"] != "system" else "the system as a whole"
+    what = (f"Between {f0['window_start']} and {f0['window_end']}, {where} showed {PLAIN_WHAT.get(kind, 'unusual behaviour')}."
+            + (f" You can see it in {lines}." if lines else ""))
+    if root_causes:
+        rc = root_causes[0]
+        rc_lines = ", ".join(f"L{i}" for i in rc.get("evidence_line_ids", [])[:2])
+        what += (f" The trouble seems to start in {rc['service']}, which was the first to show problems"
+                 + (f" ({rc_lines})." if rc_lines else "."))
+    why = PLAIN_WHY.get(kind, PLAIN_WHY["template_mix"])
+    steps = [f"{r['title']}: {r['action']}" for r in recs[:2]]
+    todo = " Then: ".join(steps) if steps else "Look at the cited log lines and the service named above."
+    urgency = PLAIN_URGENCY.get(level, PLAIN_URGENCY["Low"])
+    ttf = pred.get("time_to_failure", {})
+    if level != "Low" and ttf.get("estimated_minutes") not in (None, 0, 0.0):
+        urgency += f" If nothing changes, trouble could start in about {ttf['estimated_minutes']} min."
+    return [
+        {"heading": "What happened", "text": what},
+        {"heading": "Why it matters", "text": why},
+        {"heading": "What to do next", "text": todo},
+        {"heading": "How urgent", "text": urgency},
+    ]
 
 
 def _cited_lines(top_findings: List[dict], root_causes: List[dict], limit: int = 6) -> List[int]:
@@ -123,6 +188,7 @@ def select_playbooks(cfg: dict, urgent: bool = False) -> Dict[str, Any]:
         "risk_score": risk_score,
         "recommendations": recs[:4],
         "executive_summary": exec_summary,
+        "plain_explanation": plain_explanation(top_findings, root_causes, pred, recs[:4]),
     }
     with open(cfg["paths"]["recommendations"], "w", encoding="utf-8") as f:
         json.dump(payload, f, indent=2)
@@ -145,26 +211,9 @@ def _deterministic_answer(question: str, cfg: dict) -> tuple[str, List[Dict[str,
     recs = EvidenceStore(cfg).load_json("recommendations", {})
     calls.append({"tool": "read_recommendations", "args": {}, "output": recs})  # playbook text is quoted as is
 
-    top = anomalies.get("anomalies", [])
-    parts = [f"Risk is {pred.get('overall_risk_level', 'Low')} with a score of {pred.get('overall_risk_score', 0.0)}. "
-             f"There are {len(top)} verified anomaly episode(s)."]
-    if top:
-        f0 = top[0]
-        lines = ", ".join(f"L{i}" for i in f0.get("evidence_line_ids", [])[:3])
-        parts.append(f"The strongest episode peaks at {f0['peak_window']} on {f0['scope']}: {f0['reasons'][0] if f0['reasons'] else f0.get('type', '')}"
-                     + (f" (see {lines})." if lines else "."))
-    rcs = rca.get("root_causes", [])
-    if rcs:
-        rc0 = rcs[0]
-        lines = ", ".join(f"L{i}" for i in rc0.get("evidence_line_ids", [])[:3])
-        parts.append(f"Most likely root cause: {rc0['service']} (score {rc0['root_cause_score']}), first trouble at {rc0['earliest_onset']}"
-                     + (f", see {lines}." if lines else "."))
-    ttf = pred.get("time_to_failure", {})
-    if ttf.get("estimated_minutes") is not None:
-        parts.append(f"Time to failure is about {ttf['estimated_minutes']} min (band {ttf['band_low_minutes']} to {ttf['band_high_minutes']} min).")
-    for r in recs.get("recommendations", [])[:2]:
-        parts.append(f"Next step ({r['priority']}): {r['title']}. {r['action']}")
-    return "\n".join(parts), calls
+    sections = plain_explanation(anomalies.get("anomalies", []), rca.get("root_causes", []), pred,
+                                 recs.get("recommendations", []))
+    return "\n".join(f"{s['heading']}: {s['text']}" for s in sections), calls
 
 
 def answer_question(question: str, cfg: dict | None = None) -> Dict[str, Any]:
